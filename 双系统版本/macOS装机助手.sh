@@ -1,6 +1,6 @@
 #!/bin/bash
 # ============================================================
-#  macOS装机助手 v1.1.0
+#  macOS装机助手 v1.2.0
 #  dynabook G83 / i5-1145G7 黑苹果 · macOS 侧检查与收尾工具
 #
 #  用法（FAT32 的 U 盘拷不进执行权限，必须先拷到桌面）：
@@ -12,7 +12,7 @@
 #    或直接：  bash ~/Desktop/macOS装机助手.sh
 # ============================================================
 
-VERSION="1.1.0"
+VERSION="1.2.0"
 LINE="────────────────────────────────────────────────────────"
 
 c_reset="\033[0m"; c_red="\033[31m"; c_grn="\033[32m"
@@ -65,6 +65,32 @@ mount_esp() {
         fi
     done
     return 1
+}
+
+# 读取当前 boot-args（OpenCore 传进来的启动参数）
+bootargs_now() {
+    nvram -p 2>/dev/null | grep -m1 '^boot-args' | awk '{$1=""; sub(/^[[:space:]]*/,""); print}'
+}
+
+# 读取 csr-active-config 的原始字节，输出形如 03080000
+csr_bytes() {
+    nvram -p 2>/dev/null | grep -m1 'csr-active-config' | awk '{print $2}' | tr -d '%' | tr 'A-Z' 'a-z'
+}
+
+# 取已加载 kext 的版本号
+kext_ver() {
+    kextstat 2>/dev/null | grep -i "$1" | head -1 | sed -n 's/.*(\([0-9][0-9.]*\)).*/\1/p'
+}
+
+# 显卡显存那一行的数值
+vram_total() {
+    system_profiler SPDisplaysDataType 2>/dev/null | grep -i "VRAM" | head -1 | sed 's/.*: *//'
+}
+
+# 在 config.plist 里搜含关键字的字符串（用来查 Kernel → Add 的登记项）
+efi_strings() {
+    plutil -convert xml1 -o - "$1/EFI/OC/config.plist" 2>/dev/null \
+        | grep -o '<string>[^<]*</string>' | sed 's/<[^>]*>//g' | grep -i "$2"
 }
 
 # ────────────────────────────── 1. 系统概览
@@ -251,7 +277,8 @@ show_kext() {
         else
             warn "WhateverXe 已在跑，但图形驱动没绑定 —— 还没装 WhateverXe-Graphics 安装包"
             info "配套关系：WhateverXe 0.8.7 ↔ WhateverXe-Graphics 0.4.6"
-            info "下载：github.com/b00t0x/WhateverXe-Graphics/releases"
+            info "boot-args：$(bootargs_now)"
+            info "直接回主菜单按 9，会先查 injector / boot-args / SIP，再一键装"
             info "装完必须重启，重启后再回来看这一项"
         fi
     elif echo "$ks" | grep -q "WhateverGreen"; then
@@ -379,16 +406,256 @@ make_report() {
         pmset -g
         echo
         echo "================ EFI 目录 ================"
-        if [ -d /Volumes/EFI/EFI ]; then
-            find /Volumes/EFI/EFI -maxdepth 2 | head -60
+        local esp_dbg
+        esp_dbg=$(mount_esp 2>/dev/null)
+        if [ -n "$esp_dbg" ]; then
+            echo "挂载点：$esp_dbg"
+            find "$esp_dbg/EFI" -maxdepth 2 | head -40
+            echo
+            echo "---- EFI/OC/Kexts ----"
+            ls -1 "$esp_dbg/EFI/OC/Kexts" 2>/dev/null
+            echo
+            echo "---- config.plist 里的 Kernel → Add ----"
+            plutil -convert xml1 -o - "$esp_dbg/EFI/OC/config.plist" 2>/dev/null \
+                | grep -o '<string>[^<]*\.kext</string>' | sed 's/<[^>]*>//g' | sort -u
         else
             echo "EFI 未挂载（可先执行第 3 项）"
         fi
+        echo
+        echo "================ 显卡驱动前提 ================"
+        echo "boot-args：$(bootargs_now)"
+        echo "csr-active-config：$(csr_bytes)"
+        echo "WhateverXe：$(kext_ver WhateverXe)  AppleIntelTGLCompat：$(kext_ver AppleIntelTGLCompat)"
+        echo "VRAM：$(vram_total)"
     } > "$f" 2>&1
     ok "报告已保存：$f"
     info "大小：$(du -h "$f" | awk '{print $1}')"
     printf "\n把这个文件拖进对话，就能据此判断缺什么驱动。\n"
     pause_it
+}
+
+# ────────────────────────────── 9. Intel Xe 显卡驱动
+XE_VER="0.4.6"
+XE_PKG_URL="https://github.com/b00t0x/WhateverXe-Graphics/releases/download/v${XE_VER}/WhateverXe-Graphics-${XE_VER}.pkg"
+XE_ANCHOR_TGZ="https://codeload.github.com/b00t0x/AMFIAnchor/tar.gz/refs/heads/main"
+
+xe_graphics() {
+    head1 "九、Intel Xe 显卡驱动（WhateverXe Graphics）"
+    say "目的：让 0x9A49 核显真正绑定驱动，显存从 7 MB 变成 1536 MB，Metal 可用。"
+    say "这个安装包装在 /Library，不碰 EFI、不改系统快照，装错可以用 uninstall.sh 卸掉。"
+
+    printf "\n%b当前状态%b\n" "$c_bold" "$c_reset"
+    local vram wx lilu tgl
+    vram=$(vram_total); wx=$(kext_ver WhateverXe); lilu=$(kext_ver Lilu); tgl=$(kext_ver AppleIntelTGLCompat)
+    info "系统版本：macOS $(sw_vers -productVersion) ($(sw_vers -buildVersion))"
+    info "显存：${vram:-读不到}"
+    info "Lilu：${lilu:-未加载}　WhateverXe：${wx:-未加载}　AppleIntelTGLCompat：${tgl:-未加载}"
+
+    case "$(sw_vers -productVersion)" in
+        15.8*) ok "系统版本在官方支持范围内（Sequoia 15.8.x）" ;;
+        *)     warn "官方只保证 Sequoia 15.8.x，当前是 $(sw_vers -productVersion)，可能装不上" ;;
+    esac
+
+    if [ -n "$tgl" ]; then
+        ok "图形驱动已经装过（AppleIntelTGLCompat $tgl 已加载），不必重复安装"
+        info "如果显存仍是 7 MB，问题在 boot-args 或 SIP，不在安装包"
+        pause_it; return
+    fi
+    if [ -z "$wx" ]; then
+        bad "WhateverXe 没加载，先解决这个再装图形驱动"
+        pause_it; return
+    fi
+
+    need_sudo || { pause_it; return; }
+
+    local espmp
+    if ! espmp=$(mount_esp); then
+        bad "EFI 挂不上。先回主菜单跑第 3 项，EFI 挂上并备份好再回来"
+        pause_it; return
+    fi
+    info "EFI：$espmp"
+
+    local kexts problems inj_kext inj_cfg ba ba_ok csr
+    kexts="$espmp/EFI/OC/Kexts"
+    problems=0
+
+    printf "\n%b装包前的前提检查（缺一项都别装，装了只会白重启）%b\n" "$c_bold" "$c_reset"
+
+    # ① WhateverGreen 互斥
+    if [ -d "$kexts/WhateverGreen.kext" ]; then
+        bad "EFI 里有 WhateverGreen.kext —— 与 WhateverXe 互斥，必须先删掉";
+        problems=$((problems+1))
+    else
+        ok "没有 WhateverGreen 干扰"
+    fi
+
+    # ② AMFIAnchor 本体
+    if [ -d "$kexts/AMFIAnchor.kext" ]; then
+        ok "AMFIAnchor.kext 在 EFI/OC/Kexts"
+    else
+        bad "EFI/OC/Kexts 里没有 AMFIAnchor.kext"
+        problems=$((problems+1))
+    fi
+
+    # ③ 信任锚点 injector（没有它，驱动的自签 CA 不被系统信任）
+    inj_kext=""
+    for k in AMFIAnchorInjector WhateverXeAnchor AMFIAnchorInjectorXe; do
+        if [ -d "$kexts/$k.kext" ]; then inj_kext="$k.kext"; break; fi
+    done
+    if [ -n "$inj_kext" ]; then
+        ok "信任锚点 kext：$inj_kext"
+    else
+        bad "缺 AMFIAnchorInjector.kext —— 装完驱动系统不认它的签名，驱动照样不加载"
+        problems=$((problems+1))
+    fi
+
+    # ④ config.plist 的 Kernel → Add 必须登记过锚点
+    inj_cfg=$(efi_strings "$espmp" "Injector" | grep -i '\.kext' | tr '\n' ' ')
+    if [ -z "$inj_cfg" ]; then
+        inj_cfg=$(efi_strings "$espmp" "Anchor" | grep -i '\.kext' | grep -v '^AMFIAnchor\.kext$' | tr '\n' ' ')
+    fi
+    if [ -n "$inj_cfg" ]; then
+        ok "Kernel → Add 已登记：$(printf '%s' "$inj_cfg" | cut -c1-60)"
+    else
+        bad "config.plist 的 Kernel → Add 里没有锚点条目（不登记就不会加载）"
+        problems=$((problems+1))
+    fi
+
+    # ⑤ boot-args
+    ba=$(bootargs_now)
+    ba_ok=1
+    if [ -z "$ba" ]; then
+        bad "boot-args 是空的，需要 -allow3d -disablegfxfirmware"
+        ba_ok=0; problems=$((problems+1))
+    else
+        info "boot-args：$ba"
+        printf '%s' "$ba" | grep -q -- "-allow3d"            || { bad "boot-args 缺 -allow3d"; ba_ok=0; problems=$((problems+1)); }
+        printf '%s' "$ba" | grep -q -- "-disablegfxfirmware" || { bad "boot-args 缺 -disablegfxfirmware"; ba_ok=0; problems=$((problems+1)); }
+        if [ -n "$(printf '%s' "$ba" | grep -oe 'wex[a-z]*=[0-9]*')" ]; then
+            info "带 WhateverXe 版本开关：$(printf '%s' "$ba" | grep -oe 'wex[a-z]*=[0-9]*')"
+        fi
+    fi
+
+    # ⑥ SIP
+    csr=$(csr_bytes)
+    if [ "$csr" = "03080000" ]; then
+        ok "SIP = 03080000（0x803），符合要求"
+    else
+        bad "csr-active-config 是 ${csr:-未设置}，必须改成 03080000（0x803）"
+        problems=$((problems+1))
+    fi
+
+    printf "\n"
+    if [ "$problems" -gt 0 ]; then
+        bad "有 $problems 项不满足，先补再装"
+        printf "\n%b逐项怎么补%b\n" "$c_bold" "$c_reset"
+        if [ -z "$inj_kext" ] || [ -z "$inj_cfg" ]; then
+            say "  1) 锚点 kext：从 github.com/b00t0x/AMFIAnchor 的 Injectors 目录取"
+            say "     AMFIAnchorInjector.kext，放进 EFI/OC/Kexts，然后在 config.plist 的"
+            say "     Kernel → Add 加一条：BundlePath=AMFIAnchorInjector.kext，"
+            say "     PlistPath=Contents/Info.plist，ExecutablePath 留空，"
+            say "     MinKernel=20.0.0，MaxKernel=25.99.99，顺序放在 AMFIAnchor 之后。"
+        fi
+        if [ "$ba_ok" != "1" ]; then
+            say "  2) boot-args：在 config.plist 的 NVRAM → Add → 7C436110-AB2A-4BBB-A880-FE41995C9F82"
+            say "     的 boot-args 里补上 -allow3d -disablegfxfirmware"
+        fi
+        if [ "$csr" != "03080000" ]; then
+            say "  3) SIP：同一处的 csr-active-config 改成 03080000，或 boot-args 加 -csr-disable"
+        fi
+        printf "\n是否让脚本自动补齐「锚点 kext + Kernel → Add 登记」这一项？(y/N) "
+        read -r ans
+        case "$ans" in y|Y) xe_fix_injector "$espmp" ;; esac
+        pause_it; return
+    fi
+
+    ok "六项前提全部满足，可以装驱动了"
+    printf "\n包：WhateverXe-Graphics %s（配套 WhateverXe %s）\n" "$XE_VER" "$wx"
+    info "$XE_PKG_URL"
+    printf "\n安装会输一次密码，装完必须重启。现在开始？(y/N) "
+    read -r ans
+    case "$ans" in y|Y) ;; *) info "已取消，系统没做任何改动"; pause_it; return ;; esac
+
+    local pkg="/tmp/WhateverXe-Graphics-${XE_VER}.pkg"
+    info "下载中，慢的话等一两分钟..."
+    if ! curl -L --fail --progress-bar -o "$pkg" "$XE_PKG_URL"; then
+        bad "下载失败，检查网络；也可以浏览器直接打开上面的地址下"
+        pause_it; return
+    fi
+    ok "已下载：$(du -h "$pkg" | awk '{print $1}')"
+
+    info "开始安装（要输管理员密码）..."
+    if sudo installer -pkg "$pkg" -target /; then
+        ok "安装成功"
+        printf "\n%b现在必须重启，不重启驱动不生效%b\n" "$c_bold" "$c_reset"
+        info "重启后回主菜单按 1：显存应显示 1536 MB，Metal 支持那一栏应不再是空"
+        info "如果还是 7 MB，按 8 生成诊断报告发我"
+        printf "\n马上重启？(y/N) "
+        read -r r
+        case "$r" in y|Y) sudo shutdown -r now ;; *) info "记得自己重启一次" ;; esac
+    else
+        bad "安装失败"
+        info "日志最后 30 行："
+        sudo tail -n 30 /var/log/install.log 2>/dev/null | sed 's/^/    /'
+        info "常见原因：SIP 不是 0x803、AuxKC 重建失败、磁盘空间不足"
+    fi
+    pause_it
+}
+
+# 自动把 AMFIAnchorInjector.kext 放进 EFI 并在 Kernel → Add 登记
+xe_fix_injector() {
+    local espmp="$1" kexts tmpd src cfg bak pb cnt
+    kexts="$espmp/EFI/OC/Kexts"
+    cfg="$espmp/EFI/OC/config.plist"
+    [ -d "$kexts" ] || { bad "找不到 $kexts"; return; }
+    [ -f "$cfg" ]  || { bad "找不到 config.plist"; return; }
+
+    if [ ! -d "$kexts/AMFIAnchorInjector.kext" ]; then
+        tmpd=$(mktemp -d)
+        info "下载 AMFIAnchor 仓库（约 1 MB）..."
+        if ! curl -L --fail -o "$tmpd/a.tgz" "$XE_ANCHOR_TGZ"; then
+            bad "下载失败。手动办法：github.com/b00t0x/AMFIAnchor → Injectors 里把 AMFIAnchorInjector.kext 拖进 EFI/OC/Kexts"
+            rm -rf "$tmpd"; return
+        fi
+        tar -xzf "$tmpd/a.tgz" -C "$tmpd" 2>/dev/null
+        src=$(find "$tmpd" -maxdepth 4 -type d -name "AMFIAnchorInjector.kext" 2>/dev/null | head -1)
+        if [ -z "$src" ]; then
+            bad "压缩包里没找到 AMFIAnchorInjector.kext"; rm -rf "$tmpd"; return
+        fi
+        cp -R "$src" "$kexts/" && ok "已放入：EFI/OC/Kexts/AMFIAnchorInjector.kext"
+        rm -rf "$tmpd"
+    else
+        ok "AMFIAnchorInjector.kext 已在 EFI/OC/Kexts"
+    fi
+
+    bak="$espmp/EFI/OC/config.plist.bak_$(date +%Y%m%d_%H%M)"
+    cp "$cfg" "$bak" 2>/dev/null || { bad "config.plist 备份失败，为了安全不动它了"; return; }
+    cp "$cfg" "$HOME/Desktop/config.plist.$(date +%Y%m%d_%H%M).bak" 2>/dev/null
+    info "config.plist 已备份：$bak（桌面另存一份）"
+
+    pb="/usr/libexec/PlistBuddy"
+    cnt=$("$pb" -c "Print :Kernel:Add" "$cfg" 2>/dev/null | grep -c "Dict {")
+    [ -z "$cnt" ] && cnt=0
+
+    "$pb" -c "Add :Kernel:Add: dict" "$cfg" >/dev/null 2>&1
+    "$pb" -c "Add :Kernel:Add:$cnt:Arch string x86_64" "$cfg" >/dev/null 2>&1
+    "$pb" -c "Add :Kernel:Add:$cnt:BundlePath string AMFIAnchorInjector.kext" "$cfg" >/dev/null 2>&1
+    "$pb" -c "Add :Kernel:Add:$cnt:Comment string AMFIAnchor Injector" "$cfg" >/dev/null 2>&1
+    "$pb" -c "Add :Kernel:Add:$cnt:Enabled bool true" "$cfg" >/dev/null 2>&1
+    "$pb" -c "Add :Kernel:Add:$cnt:ExecutablePath string " "$cfg" >/dev/null 2>&1
+    "$pb" -c "Add :Kernel:Add:$cnt:MaxKernel string 25.99.99" "$cfg" >/dev/null 2>&1
+    "$pb" -c "Add :Kernel:Add:$cnt:MinKernel string 20.0.0" "$cfg" >/dev/null 2>&1
+    "$pb" -c "Add :Kernel:Add:$cnt:PlistPath string Contents/Info.plist" "$cfg" >/dev/null 2>&1
+
+    if plutil -lint "$cfg" >/dev/null 2>&1 && plutil -convert xml1 -o - "$cfg" 2>/dev/null | grep -q "AMFIAnchorInjector"; then
+        ok "Kernel → Add 已加上 AMFIAnchorInjector.kext（排在第 $cnt 位，在 AMFIAnchor 之后）"
+        info "重启一次让 injector 生效，再回来按 9 装显卡驱动"
+    else
+        cp "$bak" "$cfg" 2>/dev/null
+        bad "自动改 config.plist 没成功，已还原成原样，系统不受影响"
+        info "手动办法：用 ProperTree 打开 config.plist，在 Kernel → Add 里照着 AMFIAnchor 那条"
+        info "复制一条，BundlePath 改成 AMFIAnchorInjector.kext，ExecutablePath 清空"
+    fi
 }
 
 # ────────────────────────────── 主菜单
@@ -412,8 +679,9 @@ main_menu() {
     say "  ${c_bold}6${c_reset}) 硬件功能自检（Wi-Fi/蓝牙/音频/电池）"
     say "  ${c_bold}7${c_reset}) 常用系统调整"
     say "  ${c_bold}8${c_reset}) 生成诊断报告到桌面"
+    say "  ${c_bold}9${c_reset}) 装 Intel Xe 显卡驱动（前提检查 + 一键安装）"
     say "  ${c_bold}0${c_reset}) 退出"
-    printf "\n请选择 [0-8]："
+    printf "\n请选择 [0-9]："
 }
 
 while true; do
@@ -428,6 +696,7 @@ while true; do
         6) check_hw ;;
         7) tweaks ;;
         8) make_report ;;
+        9) xe_graphics ;;
         0) printf "\n收工。\n"; exit 0 ;;
         *) printf "\n${c_red}无效选项${c_reset}\n"; sleep 1 ;;
     esac
