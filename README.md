@@ -98,6 +98,42 @@ dynabook G83（i5-1145G7 / Tiger Lake）黑苹果 **OpenCore EFI 部署助手** 
 
 ---
 
+## 配套工具：恢复盘制作助手（v1.0.0）
+
+仓库里的 `恢复盘制作助手.ps1` + `启动恢复盘助手.cmd` 是同一套界面的姊妹工具，专门解决「恢复镜像怎么写进 U 盘」这件事。
+
+**它能做什么**
+
+- 插入 U 盘后自动识别，列出盘符、容量、文件系统、卷标
+- 自动扫描桌面 / 下载 / 脚本目录找 `BaseSystem.dmg` + `BaseSystem.chunklist`，找不到会提示
+- **内置苹果官方恢复镜像下载器**，不依赖 Python：直接请求 `osrecovery.apple.com`，把 843 MB 的 `BaseSystem.dmg` 下到桌面
+- 点「一键写入」后自动完成：格式化为 FAT32（卷标 `OCRECOVERY`）→ 建 `com.apple.recovery.boot` → 拷贝两个文件 → SHA256 比对 → chunklist 分块校验 → 完成提示
+- 右下角「技术说明」列出每一步手工等价命令（`Format-Volume`、`diskpart`、`Copy-Item`、`Get-FileHash`），以及 Rufus / Etcher 为什么不能用
+
+**内置下载器的请求细节**
+
+```
+1. GET  http://osrecovery.apple.com/                 → 取 Set-Cookie 里的 session
+2. POST http://osrecovery.apple.com/InstallationPayload/RecoveryImage
+   Content-Type: text/plain
+   body 用 \n 分隔（不是 &）：
+     cid=<16位随机HEX>   ← 必须 16 位，32 位会被拒（Bad cid length）
+     sn=00000000000000000
+     bid=Mac-937A206F2EE63C01
+     k=<64位随机HEX>
+     fg=<64位随机HEX>
+     os=default
+   响应：AP 产品 / AU 镜像地址 / AT 镜像会话 / CU 校验文件地址 / CT 校验会话
+3. GET AU，请求头 Cookie: AssetToken=<AT>
+4. GET CU，请求头 Cookie: AssetToken=<CT>
+```
+
+**为什么不能简单拷文件**
+
+OpenCore 只能读 FAT32 和 HFS+。U 盘如果是 exFAT / NTFS，把 `BaseSystem.dmg` 拷进去开机会完全不认，必须重新格式化成 FAT32。另外路径和文件名是写死的：`com.apple.recovery.boot\BaseSystem.dmg`，少一个目录或改一个字母都找不到。
+
+---
+
 ## 七步之后：安装前必读
 
 **七步全绿只代表「引导」搭好了**——EFI 进了 ESP、OpenCore 启动项建好、顺序设对。真正开始装 macOS 之前，还差两样东西。工具右下角有 **「安装必读」** 按钮，完整内容都在里面（可一键复制）。
