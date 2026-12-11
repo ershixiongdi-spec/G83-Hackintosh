@@ -4,7 +4,7 @@ param([switch]$Elevated)
 
 $ErrorActionPreference = 'Continue'
 
-$script:Version  = '1.1.0'
+$script:Version  = '1.2.0'
 $script:BuildDate = '2026-12-11'
 $script:AppName  = '恢复盘制作助手'
 
@@ -12,6 +12,7 @@ $script:AppName  = '恢复盘制作助手'
 $script:BoardId  = 'Mac-937A206F2EE63C01'
 $script:Mlb      = '00000000000000000'
 $script:MinDmgBytes = 700MB
+$script:MinUsbGB    = 8
 
 # ---------------------------------------------------------------- 提权
 function Test-Admin {
@@ -66,17 +67,28 @@ function Find-RecoveryImage {
 
 function Get-UsbDisks {
     $res = @()
-    foreach ($d in (Get-Disk | Where-Object { $_.BusType -eq 'USB' -and -not $_.IsBoot -and -not $_.IsSystem })) {
+    foreach ($d in (Get-Disk | Where-Object { $_.BusType -eq 'USB' })) {
+        # 双重保险：系统盘 / 引导盘一律不列入
+        if ($d.IsBoot -or $d.IsSystem) { continue }
         $p = Get-Partition -DiskNumber $d.Number -ErrorAction SilentlyContinue | Where-Object { $_.DriveLetter } | Select-Object -First 1
-        if (-not $p) { continue }
-        $v = Get-Volume -DriveLetter $p.DriveLetter -ErrorAction SilentlyContinue
+        $v = $null
+        if ($p) { $v = Get-Volume -DriveLetter $p.DriveLetter -ErrorAction SilentlyContinue }
+        $sizeGb = [math]::Round($d.Size/1GB, 2)
+        $small = ($d.Size -lt ($script:MinUsbGB * 1GB))
+        $letterTxt = $(if ($p) { [string]$p.DriveLetter + ':' } else { '(无盘符)' })
+        $fsTxt = $(if ($v) { $v.FileSystem } else { '未格式化' })
+        $labelTxt = $(if ($v -and $v.FileSystemLabel) { '(' + $v.FileSystemLabel + ')' } else { '' })
+        $flag = $(if ($small) { '  ⚠ 小于 ' + $script:MinUsbGB + ' GB，无法制作' } else { '' })
         $res += [pscustomobject]@{
             DiskNumber = $d.Number
-            Letter     = [string]$p.DriveLetter
+            Letter     = $(if ($p) { [string]$p.DriveLetter } else { '' })
+            HasLetter  = [bool]$p
             Label      = $(if ($v) { $v.FileSystemLabel } else { '' })
             Fs         = $(if ($v) { $v.FileSystem } else { '' })
-            SizeGB     = [math]::Round($d.Size/1GB, 2)
-            Display    = ('{0}:  {1} GB  {2}  {3}' -f $p.DriveLetter, [math]::Round($d.Size/1GB,2), $(if ($v) { $v.FileSystem } else { '?' }), $(if ($v -and $v.FileSystemLabel) { '(' + $v.FileSystemLabel + ')' } else { '' }))
+            SizeGB     = $sizeGb
+            Bytes      = $d.Size
+            TooSmall   = $small
+            Display    = ('{0}  {1} GB  {2}  {3}{4}' -f $letterTxt, $sizeGb, $fsTxt, $labelTxt, $flag)
         }
     }
     return $res
@@ -131,10 +143,37 @@ function Test-Chunklist([string]$dmgPath, [string]$cnkPath) {
     }
 }
 
+function Test-UsbTarget($disk) {
+    if (-not $disk) {
+        return @{ Ok = $false; Log = '所选设备已不存在'; Msg = '所选设备已不存在，请点「刷新」重新检测。'; Title = '设备丢失' }
+    }
+    if ($disk.BusType -ne 'USB') {
+        return @{ Ok = $false;
+                  Log = ('磁盘 ' + $disk.Number + ' 的总线类型是 ' + $disk.BusType + '，不是 USB，拒绝写入');
+                  Msg = '该设备不是 USB 移动盘，工具拒绝对其操作。请插入 U 盘后点「刷新」。';
+                  Title = '已阻止' }
+    }
+    if ($disk.IsBoot -or $disk.IsSystem) {
+        return @{ Ok = $false; Log = '该设备是系统/引导盘，拒绝写入'
+                  Msg = '该设备被识别为系统盘或引导盘，绝对不允许格式化。'; Title = '已阻止' }
+    }
+    if ($disk.Size -lt ($script:MinUsbGB * 1GB)) {
+        $gb = [math]::Round($disk.Size/1GB, 2)
+        return @{ Ok = $false;
+                  Log = ('U 盘只有 ' + $gb + ' GB，小于 ' + $script:MinUsbGB + ' GB，容量不足');
+                  Msg = ('这个 U 盘只有 ' + $gb + ' GB，小于 ' + $script:MinUsbGB + ' GB，容量不足以制作恢复盘。' + "`r`n`r`n" +
+                         '恢复镜像是 884 MB，但镜像、校验文件与 FAT32 簇开销加起来至少要 8 GB 才稳妥。' + "`r`n`r`n" +
+                         '请换一个 8 GB 以上的 U 盘（建议 16 GB）。');
+                  Title = '容量不足' }
+    }
+    return @{ Ok = $true }
+}
+
 function Get-DiskSpaceInfo {
     $cPart = Get-Partition -DriveLetter C -ErrorAction Stop
     $diskNo = $cPart.DiskNumber
     $d = Get-Disk -Number $diskNo
+    if ($d.BusType -eq 'USB') { throw 'C 盘位于 USB 设备上，本工具拒绝对其压缩' }
     $parts = Get-Partition -DiskNumber $diskNo -ErrorAction SilentlyContinue
     $sumParts = ($parts | Measure-Object -Property Size -Sum).Sum
     $sup = Get-PartitionSupportedSize -DriveLetter C
@@ -332,32 +371,40 @@ $imgBox.Controls.Add($noteLbl)
 
 # ---------------------------------------------------------------- U 盘区
 $usbBox = New-Object System.Windows.Forms.GroupBox
-$usbBox.Text = '② 目标 U 盘'
+$usbBox.Text = '② 目标 U 盘（仅 USB 移动盘，≥ 8 GB）'
 $usbBox.Location = New-Object System.Drawing.Point(18, 198)
-$usbBox.Size = New-Object System.Drawing.Size(866, 92)
+$usbBox.Size = New-Object System.Drawing.Size(866, 100)
 $usbBox.BackColor = [System.Drawing.Color]::White
 $form.Controls.Add($usbBox)
 
 $usbCombo = New-Object System.Windows.Forms.ComboBox
-$usbCombo.Location = New-Object System.Drawing.Point(12, 26)
-$usbCombo.Size = New-Object System.Drawing.Size(560, 24)
+$usbCombo.Location = New-Object System.Drawing.Point(12, 24)
+$usbCombo.Size = New-Object System.Drawing.Size(660, 24)
 $usbCombo.DropDownStyle = 'DropDownList'
 $usbBox.Controls.Add($usbCombo)
 
 $usbRefresh = New-Object System.Windows.Forms.Button
 $usbRefresh.Text = '刷新'
-$usbRefresh.Location = New-Object System.Drawing.Point(584, 25)
+$usbRefresh.Location = New-Object System.Drawing.Point(684, 23)
 $usbRefresh.Size = New-Object System.Drawing.Size(80, 26)
 $usbRefresh.FlatStyle = 'Flat'
 $usbBox.Controls.Add($usbRefresh)
 
 $usbWarn = New-Object System.Windows.Forms.Label
 $usbWarn.Text = '⚠ 写入会清空所选 U 盘的全部数据，请确认盘内没有需要保留的文件'
-$usbWarn.Location = New-Object System.Drawing.Point(12, 56)
+$usbWarn.Location = New-Object System.Drawing.Point(12, 52)
 $usbWarn.Size = New-Object System.Drawing.Size(830, 20)
 $usbWarn.ForeColor = [System.Drawing.Color]::FromArgb(185, 28, 28)
 $usbWarn.Font = New-Object System.Drawing.Font('Microsoft YaHei UI', 8)
 $usbBox.Controls.Add($usbWarn)
+
+$usbNote = New-Object System.Windows.Forms.Label
+$usbNote.Text = '本机硬盘（系统盘、数据盘）不会出现在此列表；小于 8 GB 的盘装不下 884 MB 镜像的完整校验流程，会被拒写'
+$usbNote.Location = New-Object System.Drawing.Point(12, 72)
+$usbNote.Size = New-Object System.Drawing.Size(840, 18)
+$usbNote.ForeColor = [System.Drawing.Color]::FromArgb(148, 163, 184)
+$usbNote.Font = New-Object System.Drawing.Font('Microsoft YaHei UI', 8)
+$usbBox.Controls.Add($usbNote)
 
 # ---------------------------------------------------------------- 写入区
 $goBtn = New-Object System.Windows.Forms.Button
@@ -495,11 +542,19 @@ function Update-Usb {
     $usbCombo.Items.Clear()
     $script:UsbList = @(Get-UsbDisks)
     if ($script:UsbList.Count -eq 0) {
-        [void]$usbCombo.Items.Add('（未检测到 U 盘，请插入后点刷新）')
+        [void]$usbCombo.Items.Add('（未检测到 USB 移动盘，请插入后点刷新）')
         $usbCombo.SelectedIndex = 0
     } else {
         foreach ($u in $script:UsbList) { [void]$usbCombo.Items.Add($u.Display) }
         $usbCombo.SelectedIndex = 0
+    }
+    $bad = @($script:UsbList | Where-Object { $_.TooSmall })
+    if ($script:UsbList.Count -gt 0 -and $bad.Count -eq $script:UsbList.Count) {
+        $usbWarn.Text = ('⚠ 检测到的 U 盘都小于 ' + $script:MinUsbGB + ' GB，容量不足无法制作，请换一个 8 GB 以上的 U 盘')
+        $usbWarn.ForeColor = [System.Drawing.Color]::FromArgb(220, 38, 38)
+    } else {
+        $usbWarn.Text = '⚠ 写入会清空所选 U 盘的全部数据，请确认盘内没有需要保留的文件'
+        $usbWarn.ForeColor = [System.Drawing.Color]::FromArgb(185, 28, 28)
     }
 }
 
@@ -661,16 +716,42 @@ function Invoke-Write {
     if ($script:UsbList.Count -eq 0) { [void][System.Windows.Forms.MessageBox]::Show('没有检测到 U 盘。', '缺少 U 盘', 'OK', 'Warning'); return }
 
     $u = $script:UsbList[$usbCombo.SelectedIndex]
-    $msg = ('即将格式化 {0}:（{1} GB，卷标 OCRECOVERY）' + "`r`n`r`n" + '这个过程会彻底清空该盘上的所有数据，且不可恢复。' + "`r`n`r`n" + '确认继续吗？') -f $u.Letter, $u.SizeGB
+
+    # ---- 硬校验：只允许 USB 移动盘，绝不碰本机磁盘 ----
+    $live = Get-Disk -Number $u.DiskNumber -ErrorAction SilentlyContinue
+    $chk = Test-UsbTarget $live
+    if (-not $chk.Ok) {
+        Write-Log ('【已阻止】' + $chk.Log)
+        [void][System.Windows.Forms.MessageBox]::Show($chk.Msg, $chk.Title, 'OK', 'Error')
+        return
+    }
+
+    $target = $(if ($u.HasLetter) { $u.Letter + ':' } else { '磁盘' + $u.DiskNumber + '（无盘符）' })
+    $msg = ('即将格式化 {0}（{1} GB，卷标 OCRECOVERY）' + "`r`n`r`n" + '这个过程会彻底清空该盘上的所有数据，且不可恢复。' + "`r`n`r`n" + '确认继续吗？') -f $target, $u.SizeGB
     if ([System.Windows.Forms.MessageBox]::Show($msg, '确认写入', 'YesNo', 'Warning') -ne 'Yes') { Write-Log '已取消'; return }
 
     $script:Busy = $true
     $goBtn.Enabled = $false
     try {
-        Set-Bar 5
-        Write-Log ('开始写入 → ' + $u.Letter + ':')
+        Set-Bar 3
+        Write-Log ('开始写入 → ' + $target + '（USB 磁盘 ' + $u.DiskNumber + '）')
 
-        Write-Log '① 格式化为 FAT32...'
+        if (-not $u.HasLetter) {
+            Write-Log '① U 盘没有可用分区，正在初始化并分配盘符...'
+            $dsk = Get-Disk -Number $u.DiskNumber
+            if ($dsk.PartitionStyle -eq 'RAW') { Initialize-Disk -Number $u.DiskNumber -PartitionStyle GPT -Confirm:$false | Out-Null }
+            $np = Get-Partition -DiskNumber $u.DiskNumber -ErrorAction SilentlyContinue | Where-Object { $_.DriveLetter } | Select-Object -First 1
+            if (-not $np) { $np = New-Partition -DiskNumber $u.DiskNumber -UseMaximumSize -AssignDriveLetter }
+            $u.Letter = [string]$np.DriveLetter
+            $u.HasLetter = $true
+            Start-Sleep -Milliseconds 500
+            Write-Log ('   已分配 ' + $u.Letter + ':')
+        } else {
+            Write-Log ('① U 盘已有可用分区 ' + $u.Letter + ':，跳过初始化')
+        }
+        Set-Bar 5
+
+        Write-Log '② 格式化为 FAT32...'
         Format-Volume -DriveLetter $u.Letter -FileSystem FAT32 -NewFileSystemLabel 'OCRECOVERY' -Force -Confirm:$false | Out-Null
         Start-Sleep -Milliseconds 800
         $v = Get-Volume -DriveLetter $u.Letter -ErrorAction SilentlyContinue
@@ -681,11 +762,11 @@ function Invoke-Write {
         $dst = ($u.Letter + ':\com.apple.recovery.boot')
         New-Item -ItemType Directory -Force -Path $dst | Out-Null
 
-        Write-Log '② 复制 BaseSystem.chunklist...'
+        Write-Log '③ 复制 BaseSystem.chunklist...'
         Copy-Item -LiteralPath $script:ImageDir.Chunk -Destination $dst -Force
         Set-Bar 18
 
-        Write-Log '③ 复制 BaseSystem.dmg（843 MB，约 1-3 分钟）...'
+        Write-Log '④ 复制 BaseSystem.dmg（843 MB，约 1-3 分钟）...'
         $srcDmg = $script:ImageDir.Dmg
         $total = (Get-Item -LiteralPath $srcDmg).Length
         $inS = [System.IO.File]::OpenRead($srcDmg)
@@ -703,7 +784,7 @@ function Invoke-Write {
         Write-Log ('   完成，' + [math]::Round($done/1MB,1) + ' MB')
         Set-Bar 94
 
-        Write-Log '④ 校验文件完整性...'
+        Write-Log '⑤ 校验文件完整性...'
         $a = (Get-FileHash -LiteralPath $srcDmg -Algorithm SHA256).Hash
         $b = (Get-FileHash -LiteralPath (Join-Path $dst 'BaseSystem.dmg') -Algorithm SHA256).Hash
         if ($a -ne $b) { throw '拷贝后 SHA256 不一致' }
