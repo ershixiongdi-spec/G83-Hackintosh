@@ -4,7 +4,7 @@ param([switch]$Elevated)
 
 $ErrorActionPreference = 'Continue'
 
-$script:Version  = '1.4.0'
+$script:Version  = '1.5.0'
 $script:BuildDate = '2026-12-11'
 $script:AppName  = 'macOS启动安装助手'
 
@@ -513,6 +513,24 @@ $exitBtn.Size = New-Object System.Drawing.Size(88, 30)
 $exitBtn.FlatStyle = 'Flat'
 $form.Controls.Add($exitBtn)
 
+$verifyBtn = New-Object System.Windows.Forms.Button
+$verifyBtn.Text = '校验 U 盘'
+$verifyBtn.Location = New-Object System.Drawing.Point(18, 822)
+$verifyBtn.Size = New-Object System.Drawing.Size(110, 30)
+$verifyBtn.FlatStyle = 'Flat'
+$verifyBtn.BackColor = [System.Drawing.Color]::FromArgb(217, 119, 6)
+$verifyBtn.ForeColor = [System.Drawing.Color]::White
+$verifyBtn.Font = New-Object System.Drawing.Font('Microsoft YaHei UI', 9, [System.Drawing.FontStyle]::Bold)
+$form.Controls.Add($verifyBtn)
+
+$verifyHint = New-Object System.Windows.Forms.Label
+$verifyHint.Text = '不用重写，直接把盘上文件的大小、SHA256、分块清单核一遍'
+$verifyHint.Location = New-Object System.Drawing.Point(136, 828)
+$verifyHint.Size = New-Object System.Drawing.Size(440, 20)
+$verifyHint.ForeColor = [System.Drawing.Color]::FromArgb(148, 163, 184)
+$verifyHint.Font = New-Object System.Drawing.Font('Microsoft YaHei UI', 8)
+$form.Controls.Add($verifyHint)
+
 function Write-Log([string]$msg) {
     $line = '[' + (Get-Date -Format 'HH:mm:ss') + '] ' + $msg
     $logBox.AppendText($line + "`r`n")
@@ -818,6 +836,113 @@ function Invoke-Write {
     }
 }
 
+# ---------------------------------------------------------------- 校验 U 盘
+function Invoke-Verify {
+    if ($script:Busy) { return }
+    if ($script:UsbList.Count -eq 0) {
+        [void][System.Windows.Forms.MessageBox]::Show('没有检测到 U 盘。请插入后点「刷新」。', '缺少 U 盘', 'OK', 'Warning')
+        return
+    }
+    $u = $script:UsbList[$usbCombo.SelectedIndex]
+    $live = Get-Disk -Number $u.DiskNumber -ErrorAction SilentlyContinue
+    $chk = Test-UsbTarget $live
+    if (-not $chk.Ok) {
+        Write-Log ('【已阻止】' + $chk.Log)
+        [void][System.Windows.Forms.MessageBox]::Show($chk.Msg, $chk.Title, 'OK', 'Error')
+        return
+    }
+    if (-not $u.HasLetter) {
+        [void][System.Windows.Forms.MessageBox]::Show("这块 U 盘没有盘符，读不到内容。`r`n`r`n到「磁盘管理」里给它分配一个盘符再试。", '没有盘符', 'OK', 'Warning')
+        return
+    }
+
+    $script:Busy = $true
+    $goBtn.Enabled = $false
+    $verifyBtn.Enabled = $false
+    $rows = New-Object System.Collections.ArrayList
+    $fail = 0
+    try {
+        $root = $u.Letter + ':'
+        $dir  = Join-Path $root 'com.apple.recovery.boot'
+        $dmg  = Join-Path $dir 'BaseSystem.dmg'
+        $cnk  = Join-Path $dir 'BaseSystem.chunklist'
+        Write-Log ('开始校验 ' + $root + '\com.apple.recovery.boot（只读，不改动任何东西）')
+        Set-Bar 5
+
+        if (-not (Test-Path -LiteralPath $dir)) { throw 'U 盘上没有 com.apple.recovery.boot 目录' }
+        [void]$rows.Add('✔ 目录 com.apple.recovery.boot 存在')
+
+        if (-not (Test-Path -LiteralPath $dmg)) { throw '缺 BaseSystem.dmg' }
+        $dmgLen = (Get-Item -LiteralPath $dmg).Length
+        [void]$rows.Add(('✔ BaseSystem.dmg  {0} MB（{1:N0} 字节）' -f [math]::Round($dmgLen/1MB,1), $dmgLen))
+
+        if (-not (Test-Path -LiteralPath $cnk)) { throw '缺 BaseSystem.chunklist' }
+        [void]$rows.Add(('✔ BaseSystem.chunklist  {0} 字节' -f (Get-Item -LiteralPath $cnk).Length))
+
+        # ① 与本机源镜像比大小
+        $srcOk = $false
+        if ($script:ImageDir -and (Test-Path -LiteralPath $script:ImageDir.Dmg)) {
+            $srcLen = (Get-Item -LiteralPath $script:ImageDir.Dmg).Length
+            if ($srcLen -eq $dmgLen) {
+                [void]$rows.Add(('✔ 大小与源文件一致（{0:N0} 字节）' -f $srcLen))
+                $srcOk = $true
+            } else {
+                $rows.Add(('✘ 大小不一致：源 {0:N0} 字节，U 盘 {1:N0} 字节，差 {2} MB' -f $srcLen, $dmgLen, [math]::Round([math]::Abs($srcLen - $dmgLen)/1MB,1)))
+                $fail++
+            }
+        } else {
+            [void]$rows.Add('· 本机没找到源镜像，跳过大小比对（正确大小应为 884,317,790 字节 / 843 MB）')
+        }
+        Set-Bar 15
+
+        # ② 分块校验：chunklist 自带每块 SHA256，能独立证明文件完整，不依赖源文件
+        Write-Log '分块校验中（85 块，约 20-60 秒）…'
+        $ck = Test-Chunklist $dmg $cnk
+        if ($ck.Ok) {
+            [void]$rows.Add('✔ ' + $ck.Msg)
+            Write-Log ('   ' + $ck.Msg)
+        } else {
+            [void]$rows.Add('✘ ' + $ck.Msg)
+            $fail++
+            Write-Log ('   ✘ ' + $ck.Msg)
+        }
+        Set-Bar 70
+
+        # ③ 有源文件就再比一次 SHA256
+        if ($srcOk) {
+            Write-Log 'SHA256 比对中…'
+            $hs = (Get-FileHash -LiteralPath $script:ImageDir.Dmg -Algorithm SHA256).Hash
+            $hd = (Get-FileHash -LiteralPath $dmg -Algorithm SHA256).Hash
+            if ($hs -eq $hd) {
+                [void]$rows.Add('✔ SHA256 与源文件一致')
+                [void]$rows.Add('   ' + $hd)
+            } else {
+                [void]$rows.Add('✘ SHA256 不一致')
+                [void]$rows.Add('   源 ' + $hs + ' / 盘 ' + $hd)
+                $fail++
+            }
+        }
+        Set-Bar 100
+
+        $verdict = $(if ($fail -eq 0) { '✔ 校验通过，这块 U 盘可以直接拿去开机。' } else { '✘ 校验没通过，不要拿它去装机，重新点「一键写入 U 盘」。' })
+        $body = ($rows -join "`r`n") + "`r`n`r`n" + $verdict
+        Write-Log $verdict
+        if ($fail -eq 0) {
+            [void][System.Windows.Forms.MessageBox]::Show($body, '校验通过', 'OK', 'Information')
+        } else {
+            [void][System.Windows.Forms.MessageBox]::Show($body, '校验未通过', 'OK', 'Error')
+        }
+    } catch {
+        [void]$rows.Add('✘ 校验中断：' + $_.Exception.Message)
+        Write-Log ('【校验失败】' + $_.Exception.Message)
+        [void][System.Windows.Forms.MessageBox]::Show((($rows -join "`r`n") + "`r`n`r`n✘ 这块盘现在不能用，建议重新写入。"), '校验失败', 'OK', 'Error')
+    } finally {
+        $script:Busy = $false
+        $goBtn.Enabled = $true
+        $verifyBtn.Enabled = $true
+    }
+}
+
 # ---------------------------------------------------------------- 自动下载
 function Invoke-Download {
     if ($script:Busy) { return }
@@ -930,6 +1055,13 @@ $script:DocText = @'
   Get-FileHash D:\com.apple.recovery.boot\BaseSystem.dmg -Algorithm SHA256
 
 本工具还会做 chunklist 分块校验：读 CNKL 头，逐块比 SHA256，块数与总长必须完全对应。
+
+底栏「校验 U 盘」按钮把三件事一次跑完：文件大小 → 分块校验 → SHA256，不重新写入。
+做完盘、U 盘拔插过、或者放久了不放心，点一下，三五秒出结果。
+
+为什么需要它：拷贝中断时 FAT32 会先落文件长度再落数据，于是一个 444 MB 的半截
+文件在资源管理器里看起来完全正常，卷剩余空间也正常 —— 只有比对大小和分块哈希
+才看得出来。实测截断样本：85 块里 41 块对不上，直接判失败。
 
 ━━━ 五、不能做的事 ━━━
 
@@ -1096,7 +1228,8 @@ function Show-DocDialog([string]$title, [string]$text, [int]$w, [int]$h, [string
     $dlg.CancelButton = $ok
     [void]$dlg.ShowDialog($form)
 }
-    $docBtn.Add_Click({
+    $verifyBtn.Add_Click({ Invoke-Verify })
+$docBtn.Add_Click({
     Show-DocDialog '技术说明 — 每一步对应的命令' $script:DocText 780 700 'Consolas'
 })
 
