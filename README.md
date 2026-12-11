@@ -1,5 +1,7 @@
 # G83-Hackintosh
 
+**当前版本：v1.1.0** ｜ 构建日期：2026-12-11 ｜ [更新记录](#更新记录)
+
 dynabook G83（i5-1145G7 / Tiger Lake）黑苹果 **OpenCore EFI 部署助手** —— 图形化一键脚本。
 
 把原本需要手敲命令、手动编辑 config.plist、手动挂载 ESP 的流程，做成一个带状态检测的图形界面。每一步都会告诉你 **做完了没有、没做完是什么问题、需要下载什么**。
@@ -112,6 +114,28 @@ dynabook G83（i5-1145G7 / Tiger Lake）黑苹果 **OpenCore EFI 部署助手** 
 - **第 ⑤⑥⑦ 步会修改 ESP 分区与 UEFI 启动项**，请确认系统盘为 GPT 且为 UEFI 启动
 - 双系统场景下，**先装 macOS 再装 Windows**；Windows 安装完成后会把启动顺序改回指向自己，需要重新执行第 ⑦ 步把 OpenCore 调回第一顺位
 - 仓库中 EFI 的版权归各上游项目所有，本工具仅提供部署自动化，不含任何 EFI 二进制文件
+
+---
+
+## 更新记录
+
+### v1.1.0 — 2026-12-11
+
+**修复**
+
+- **第 ③ 步报「config.plist 里找不到键：SystemSerialNumber」**：三码位于 `PlatformInfo → Generic` 嵌套层，旧版只在 plist 根层 `dict` 里查找，因此永远找不到。改为按 `PlatformInfo/Generic` 逐层导航后再读写。
+- **三码写入后 EFI 无法解析**：`XmlDocument.Save()` 保存时会自动给 DOCTYPE 追加一个空的内部子集 `[]`，变成 `"...PropertyList-1.0.dtd"[]>`，导致 `ocvalidate` 与 OpenCore 解析器报 `Couldn't parse serialized file`。保存后增加 DOCTYPE 还原处理。
+- 读取 plist 时显式设置 `XmlResolver = $null`，断网环境下不再尝试解析 DTD。
+
+**新增**
+
+- 界面显示版本号：标题栏、标题右侧版本徽标、副标题右侧构建日期与仓库地址、环境信息栏末位
+- 日志首行打印启动版本与构建日期
+- 启动器窗口标题带版本号
+
+### v1.0.0 — 2026-12-11
+
+- 首个版本：七步图形化流程（下载 EFI 包 / 准备工具 / 生成三码 / 校验 / 部署 ESP / 创建启动项 / 设置启动顺序）
 
 ---
 
