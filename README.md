@@ -37,8 +37,9 @@ dynabook G83（i5-1145G7 / Tiger Lake）黑苹果 **OpenCore EFI 部署助手** 
 | `启动部署助手.cmd` + `OpenCore部署助手.ps1` | **引导部署**：下载 EFI、生成三码、写进 ESP、建 OpenCore 启动项 |
 | `启动macOS安装助手.cmd` + `macOS启动安装助手.ps1` | **安装准备**：把恢复镜像写进 U 盘、检查并压缩 C 盘 |
 | `启动macOS压缩助手.cmd` + `macOS系统C盘压缩助手.ps1` | **单独压盘**：只想腾空间时用这个，界面更专注 |
+| `macOS装机助手.command` + `macOS装机助手.sh` | **macOS 侧收尾**：在装好的 macOS 里检查显卡加速、磁盘布局、EFI、时间、kext、硬件功能 |
 
-每组都是 `.cmd` + `.ps1` 两个文件放同一目录，双击 `.cmd` 即可。主程序为 UTF-8 with BOM 编码，中文不会乱码。
+前三组都是 `.cmd` + `.ps1` 两个文件放同一目录，双击 `.cmd` 即可，主程序为 UTF-8 with BOM 编码，中文不会乱码。最后一组是给 macOS 用的：两个文件一起拷到 macOS 桌面，双击 `.command` 运行。
 
 > 早先的 `恢复盘制作助手.ps1` 已更名为 `macOS启动安装助手.ps1`。旧名字容易被理解成"做数据恢复盘"，实际它做的是 macOS 启动盘 + 安装前准备，所以改了名。
 >
@@ -105,7 +106,7 @@ dynabook G83（i5-1145G7 / Tiger Lake）黑苹果 **OpenCore EFI 部署助手** 
 
 ---
 
-## 配套工具：macOS启动安装助手（v1.3.0）
+## 配套工具：macOS启动安装助手（v1.4.0）
 
 原名 `恢复盘制作助手`。「恢复盘」容易被理解成做数据恢复用的盘，其实它做的是 macOS 启动盘和安装前准备，所以改成了现在这个名字。
 
@@ -134,6 +135,7 @@ dynabook G83（i5-1145G7 / Tiger Lake）黑苹果 **OpenCore EFI 部署助手** 
 - **启动即检查 C 盘压缩状态**：显示磁盘总容量、C 盘大小、可用空间、最多可压出多少、当前未分配多少；未压缩时标红并写进日志
 - **「压缩磁盘…」按钮**：弹窗里填要压出多少 GB（默认 120，上限自动算），确认后自动执行 `Resize-Partition`
 - 右下角「技术说明」列出每一步手工等价命令（`Format-Volume`、`diskpart`、`Copy-Item`、`Get-FileHash`），以及 Rufus / Etcher 为什么不能用
+- 底栏蓝色 **「装机步骤」** 按钮：从「完全关机」到「第一次进 macOS 桌面」的六步全程，含磁盘工具抹 APFS 的两个绝对禁区、装完后的启动顺序修复、`RealTimeIsUniversal` 时间修复命令，可一键复制全文
 
 **磁盘检查的判定逻辑**
 
@@ -232,6 +234,37 @@ python macrecovery.py -b Mac-937A206F2EE63C01 -m 00000000000000000 -o com.apple.
 
 ---
 
+## macOS 侧工具：macOS装机助手（v1.0.0）
+
+Windows 上的三个工具管到「能进恢复环境」为止，剩下的活要在 macOS 里干。`macOS装机助手.sh` 就是这个角色，只依赖 macOS 自带的 bash，不用装任何东西。
+
+**怎么跑起来**
+
+```bash
+# 两个文件拷到 macOS 桌面后，终端里执行一次授权
+chmod +x ~/Desktop/macOS装机助手.command
+chmod +x ~/Desktop/macOS装机助手.sh
+```
+
+授权后双击 `macOS装机助手.command` 就行，终端自动打开并进入菜单。若被 Gatekeeper 拦住（提示「来自身份不明的开发者」），右键 → 打开 → 仍要打开。
+
+**菜单八项**
+
+| 选项 | 做什么 |
+|---|---|
+| 1 | 系统概览与显卡加速检查（`system_profiler`，看 VRAM 是否 1536 MB、Metal 是否生效） |
+| 2 | 磁盘布局（`diskutil list`，确认 ESP / Windows / macOS 三个卷都在、大小对得上） |
+| 3 | OpenCore EFI 检查 + 备份到桌面 |
+| 4 | 时间时区修复（双系统必做，与 Windows 的 UTC 设置对照） |
+| 5 | 第三方 kext 加载情况（Lilu / WhateverGreen / VirtualSMC / AppleALC…） |
+| 6 | 硬件功能自检（Wi-Fi、蓝牙、音频、电池、亮度、睡眠） |
+| 7 | 常用系统调整（允许任何来源、显示隐藏文件等） |
+| 8 | 生成诊断报告到桌面，可直接拖进对话 |
+
+全程以只读为主，涉及写入的每一步都会单独问 `y/N`。
+
+---
+
 ## 注意事项
 
 - **第 ⑤⑥⑦ 步会修改 ESP 分区与 UEFI 启动项**，请确认系统盘为 GPT 且为 UEFI 启动
@@ -241,6 +274,20 @@ python macrecovery.py -b Mac-937A206F2EE63C01 -m 00000000000000000 -o com.apple.
 ---
 
 ## 更新记录
+
+### macOS启动安装助手 v1.4.0 — 2026-12-11
+
+**新增「装机步骤」按钮**
+
+- 底栏加蓝色按钮「装机步骤」，把从「完全关机」到「第一次进 macOS 桌面」的六步全程写进程序里：关机不重启、F12 选 UEFI 项、OpenCore 选单选 macOS Base System、磁盘工具必须先「显示所有设备」再分区成 APFS、安装期间 2~3 次重启都要重选 U 盘、首次配置
+- 同步收录两个绝对禁区：不要在磁盘工具里抹整块磁盘、分区时别动 Windows 分区
+- 收录装完之后的两件事：Windows 抢回第一启动项要重跑部署助手第 ⑦ 步；时间差 8 小时要执行 `reg add "HKLM\SYSTEM\CurrentControlSet\Control\TimeZoneInformation" /v RealTimeIsUniversal /t REG_DWORD /d 1 /f`
+- 弹窗支持「复制全文」，可粘到手机或另一台机器上看
+- 对话框重构成通用函数 `Show-DocDialog`，「技术说明」与「装机步骤」共用，按窗口尺寸自动排布
+
+**新增 macOS 侧工具**
+
+- `macOS装机助手.sh` + `macOS装机助手.command`：在 macOS 里跑，八项菜单做装完后的检查与收尾
 
 ### macOS系统C盘压缩助手 v1.1.0 — 2026-12-11
 
