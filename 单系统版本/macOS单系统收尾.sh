@@ -1,9 +1,9 @@
 #!/bin/bash
-# macOS单系统收尾.sh —— 单盘只装 macOS 之后的收尾工具（v1.1.0）
+# macOS单系统收尾.sh —— 单盘只装 macOS 之后的收尾工具（v1.2.0）
 # 适用：dynabook G83/HU、i5-1145G7、Iris Xe，整盘只装了 macOS，没有 Windows
 # 用法：chmod +x 本文件 && ./macOS单系统收尾.sh
 
-VERSION="1.1.0"
+VERSION="1.2.0"
 REPORT="$HOME/Desktop/macOS单系统诊断报告-$(date +%Y%m%d-%H%M).txt"
 
 C_OK="\033[1;32m"; C_NO="\033[1;31m"; C_WARN="\033[1;33m"
@@ -532,6 +532,124 @@ xe_fix_injector() {
   fi
 }
 
+# ───────────────────────────────────────────── 9. 声卡与电源
+ALC_LIST="3 11 13 21 28 30 66 69 77 99"
+
+cur_alcid() { bootargs_now | grep -o 'alcid=[0-9]*' | head -1 | cut -d= -f2; }
+
+codec_hex() {
+  ioreg -l 2>/dev/null | grep -o 'IOHDACodecVendorID" = [0-9a-fA-Fx]*' \
+    | sed 's/.*= //' | sort -u | while read -r v; do
+        case "$v" in
+          0x*|0X*) printf '%s\n' "$(printf '%s' "$v" | sed 's/^0[xX]//')" ;;
+          "") ;;
+          *)        printf '%x\n' "$v" 2>/dev/null ;;
+        esac
+      done
+}
+
+codec_name() {
+  case "$1" in
+    *10ec0256*|*0256*) echo "ALC256" ;;
+    *10ec0257*|*0257*) echo "ALC257" ;;
+    *10ec0236*|*0236*) echo "ALC236" ;;
+    *10ec0295*|*0295*) echo "ALC295" ;;
+    *10ec0898*|*10ec0899*) echo "ALC898/899" ;;
+    *) echo "未知" ;;
+  esac
+}
+
+has_output() { system_profiler SPAudioDataType 2>/dev/null | grep -q "Default Output Device: Yes"; }
+
+play_test() {
+  local f
+  for f in /System/Library/Sounds/Glass.aiff /System/Library/Sounds/Ping.aiff; do
+    [ -f "$f" ] && afplay "$f" 2>/dev/null && return 0
+  done
+  return 1
+}
+
+set_alcid() {
+  local id="$1" espmp cfg bak pb key cur new
+  if ! espmp=$(ensure_esp); then no "EFI 挂不上，先跑第 3 项"; return 1; fi
+  cfg="$espmp/EFI/OC/config.plist"; [ -f "$cfg" ] || { no "找不到 config.plist"; return 1; }
+  pb=/usr/libexec/PlistBuddy
+  key="7C436110-AB2A-4BBB-A880-FE41995C9F82"
+  cur=$("$pb" -c "Print :NVRAM:Add:$key:boot-args" "$cfg" 2>/dev/null)
+  [ -z "$cur" ] && { no "config.plist 里没读到 boot-args"; return 1; }
+  case "$cur" in
+    *alcid=*) new=$(printf '%s' "$cur" | sed -E "s/alcid=[0-9]+/alcid=${id}/") ;;
+    *)        new="$cur alcid=${id}" ;;
+  esac
+  [ "$new" = "$cur" ] && { ok "已经是 alcid=${id}"; return 0; }
+  bak="$espmp/EFI/OC/config.plist.bak_$(date +%Y%m%d_%H%M)"
+  cp "$cfg" "$bak" 2>/dev/null || { no "备份失败，不动它"; return 1; }
+  "$pb" -c "Set :NVRAM:Add:$key:boot-args $new" "$cfg" >/dev/null 2>&1
+  if plutil -lint "$cfg" >/dev/null 2>&1 && plutil -convert xml1 -o - "$cfg" 2>/dev/null | grep -q "alcid=${id}"; then
+    ok "boot-args 已改成 alcid=${id}，重启生效"
+    return 0
+  fi
+  cp "$bak" "$cfg" 2>/dev/null
+  no "写入失败，已还原"
+  return 1
+}
+
+sound_power() {
+  banner
+  line; echo "  ⑨ 声卡与电源"; line
+  sudo -v || { no "没拿到管理员权限"; pause; return; }
+
+  local raw name cur hm
+  raw=$(codec_hex | tr '\n' ' ')
+  if [ -n "$raw" ]; then
+    info "codec 编号（十六进制）：$raw"
+    name=$(codec_name "$raw")
+    [ "$name" = "未知" ] && warn "没认出型号，看上面的编号" || ok "识别为 Realtek $name"
+  else
+    warn "读不到 HDA codec"
+  fi
+
+  cur=$(cur_alcid)
+  info "当前 alcid：${cur:-未设置（用 AppleALC 默认 layout）}"
+  if has_output; then ok "有默认输出设备"; else no "没有输出设备，layout-id 不对"; fi
+
+  hm=$(pmset -g 2>/dev/null | awk '/hibernatemode/{print $2}')
+  info "hibernatemode：${hm:-读不到}"
+  [ "$hm" = "3" ] && warn "3 容易唤醒黑屏，建议改 0"
+
+  while true; do
+    echo
+    echo "  1) 播一声测试音"
+    echo "  2) 指定 layout-id"
+    echo "  3) 自动试下一个 layout"
+    echo "  4) 修睡眠（hibernatemode 0）"
+    echo "  0) 返回"
+    printf "请选择 [0-4]："
+    read -r c
+    case "$c" in
+      1) if play_test && has_output; then ok "已播放，听到即正常"; else warn "没输出设备，换 layout 才会响"; fi ;;
+      2) printf "可选：%s\n输入 layout-id（回车取消）：" "$ALC_LIST"; read -r lid
+         [ -z "$lid" ] && { info "已取消"; continue; }
+         case "$lid" in *[!0-9]*) warn "只能输数字"; continue ;; esac
+         set_alcid "$lid" ;;
+      3) local next="" i hit=0
+         for i in $ALC_LIST; do
+           [ "$hit" = "1" ] && { next="$i"; break; }
+           [ "$i" = "$cur" ] && hit=1
+         done
+         [ -z "$next" ] && next=$(echo "$ALC_LIST" | awk '{print $1}')
+         info "下一个候选：$next"; set_alcid "$next"
+         printf "现在重启去试？[y/N] "; read -r rr
+         case "$rr" in y|Y) sudo shutdown -r now ;; *) info "重启后按 1 看输出设备" ;; esac ;;
+      4) sudo pmset -a hibernatemode 0 standby 0 autopoweroff 0 >/dev/null 2>&1
+         hm=$(pmset -g 2>/dev/null | awk '/hibernatemode/{print $2}')
+         [ "$hm" = "0" ] && ok "已改为 hibernatemode 0" || no "改不动" ;;
+      0) return ;;
+      *) warn "无效选项" ;;
+    esac
+  done
+}
+
 # ───────────────────────────────────────────── 主循环
 while true; do
   banner
@@ -543,9 +661,10 @@ while true; do
   echo "  6) 硬件自检（Wi-Fi/蓝牙/音频/电池）"
   echo "  7) 生成诊断报告到桌面"
   echo "  8) 装 Intel Xe 显卡驱动（前提检查 + 一键安装）"
+  echo "  9) 声卡与电源（layout 试错 + 修睡眠）"
   echo "  0) 退出"
   echo
-  printf "请选择 [0-8]："
+  printf "请选择 [0-9]："
   read -r choice
   case "$choice" in
     1) show_overview ;;
@@ -556,6 +675,7 @@ while true; do
     6) show_hardware ;;
     7) make_report ;;
     8) xe_graphics ;;
+    9) sound_power ;;
     0) echo "收工。"; exit 0 ;;
     *) echo "  只有 0-7。"; sleep 1 ;;
   esac
