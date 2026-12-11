@@ -22,6 +22,12 @@ Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
 [System.Windows.Forms.Application]::EnableVisualStyles()
 
+# ---------------------------------------------------------------- 版本信息
+$script:AppName    = 'OpenCore EFI 部署助手'
+$script:Version    = '1.1.0'
+$script:BuildDate  = '2026-12-11'
+$script:RepoUrl    = 'https://github.com/ershixiongdi-spec/G83-Hackintosh'
+
 # ---------------------------------------------------------------- 路径与常量
 $script:WorkDir    = Join-Path $env:USERPROFILE 'OpenCoreDeploy'
 $script:EFIZip     = Join-Path $script:WorkDir 'EFI-1.5.3.zip'
@@ -197,19 +203,27 @@ function Get-OcGuid {
 
 # ---------------------------------------------------------------- 窗体
 $form = New-Object System.Windows.Forms.Form
-$form.Text = 'OpenCore EFI 部署助手 — dynabook G83 / Tiger Lake'
+$form.Text = $script:AppName + ' v' + $script:Version + ' — dynabook G83 / Tiger Lake'
 $form.Size = New-Object System.Drawing.Size(940, 880)
 $form.StartPosition = 'CenterScreen'
 $form.BackColor = [System.Drawing.Color]::FromArgb(248, 249, 251)
 $form.Font = New-Object System.Drawing.Font('Microsoft YaHei UI', 9)
 
 $title = New-Object System.Windows.Forms.Label
-$title.Text = 'OpenCore EFI 部署助手'
+$title.Text = $script:AppName
 $title.Font = New-Object System.Drawing.Font('Microsoft YaHei UI', 16, [System.Drawing.FontStyle]::Bold)
 $title.ForeColor = [System.Drawing.Color]::FromArgb(30, 41, 59)
 $title.Location = New-Object System.Drawing.Point(18, 14)
 $title.Size = New-Object System.Drawing.Size(500, 32)
 $form.Controls.Add($title)
+
+$verLabel = New-Object System.Windows.Forms.Label
+$verLabel.Text = 'v' + $script:Version
+$verLabel.Font = New-Object System.Drawing.Font('Microsoft YaHei UI', 10, [System.Drawing.FontStyle]::Bold)
+$verLabel.ForeColor = [System.Drawing.Color]::FromArgb(37, 99, 235)
+$verLabel.Location = New-Object System.Drawing.Point(300, 22)
+$verLabel.AutoSize = $true
+$form.Controls.Add($verLabel)
 
 $sub = New-Object System.Windows.Forms.Label
 $sub.Text = '按顺序完成 7 步即可完成 EFI 定制与部署。所有操作需管理员权限，本工具已自动提权。'
@@ -217,6 +231,15 @@ $sub.ForeColor = [System.Drawing.Color]::FromArgb(100, 116, 139)
 $sub.Location = New-Object System.Drawing.Point(20, 48)
 $sub.Size = New-Object System.Drawing.Size(880, 20)
 $form.Controls.Add($sub)
+
+$buildLabel = New-Object System.Windows.Forms.Label
+$buildLabel.Text = $script:BuildDate + ' · ' + $script:RepoUrl
+$buildLabel.Font = New-Object System.Drawing.Font('Microsoft YaHei UI', 8)
+$buildLabel.ForeColor = [System.Drawing.Color]::FromArgb(148, 163, 184)
+$buildLabel.Location = New-Object System.Drawing.Point(630, 48)
+$buildLabel.Size = New-Object System.Drawing.Size(275, 20)
+$buildLabel.TextAlign = 'MiddleRight'
+$form.Controls.Add($buildLabel)
 
 $infoBox = New-Object System.Windows.Forms.GroupBox
 $infoBox.Text = '本机环境'
@@ -320,7 +343,7 @@ function Update-Info {
         [void]$sb.Append('BitLocker：' + $bl.ProtectionStatus + ' / ' + $bl.VolumeStatus +
             $(if ($bl.ProtectionStatus -ne 'Off') { '（装 macOS 前必须解密）' } else { '（正确）' }))
     } catch { [void]$sb.Append('BitLocker：未启用或无法读取') }
-    [void]$sb.Append('    工作目录：' + $script:WorkDir)
+    [void]$sb.Append('    工作目录：' + $script:WorkDir + '    版本：v' + $script:Version)
     $infoLabel.Text = $sb.ToString()
 }
 
@@ -610,7 +633,8 @@ $runAll.Add_Click({
 $refresh.Add_Click({ Update-All; Write-Log '已重新检测' })
 
 $form.Add_Shown({
-    Write-Log '工具已启动，工作目录：' + $script:WorkDir
+    Write-Log ($script:AppName + ' v' + $script:Version + '（构建 ' + $script:BuildDate + '）已启动')
+    Write-Log '工作目录：' + $script:WorkDir
     Write-Log '提示：第 ⑤ 步会写入 ESP 分区，第 ⑥⑦ 步会修改 UEFI 启动项'
     Update-All
 })
