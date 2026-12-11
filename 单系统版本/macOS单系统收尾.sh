@@ -1,9 +1,9 @@
 #!/bin/bash
-# macOS单系统收尾.sh —— 单盘只装 macOS 之后的收尾工具（v1.2.0）
+# macOS单系统收尾.sh —— 单盘只装 macOS 之后的收尾工具（v1.3.0）
 # 适用：dynabook G83/HU、i5-1145G7、Iris Xe，整盘只装了 macOS，没有 Windows
 # 用法：chmod +x 本文件 && ./macOS单系统收尾.sh
 
-VERSION="1.2.0"
+VERSION="1.3.0"
 REPORT="$HOME/Desktop/macOS单系统诊断报告-$(date +%Y%m%d-%H%M).txt"
 
 C_OK="\033[1;32m"; C_NO="\033[1;31m"; C_WARN="\033[1;33m"
@@ -650,21 +650,86 @@ sound_power() {
   done
 }
 
+# ───────────────────────────────────────────── 10. 我该按哪个
+now_tz() { readlink /etc/localtime 2>/dev/null | sed 's|.*zoneinfo/||'; }
+
+checklist() {
+  banner
+  line; echo "  ⑩ 我该按哪个？（按当前状态给下一步）"; line
+  info "按装机顺序分五步，第一条打 ✘ 的就是你现在该按的"
+  local vram tgl hm tz wifi next cur
+  next=""
+
+  echo; echo "  第一步 · 了解现状"
+  ok "已进桌面：macOS $(sw_vers -productVersion)"
+
+  echo; echo "  第二步 · 引导"
+  if [ -f /Volumes/EFI/EFI/OC/OpenCore.efi ] || [ -f "$(ensure_esp 2>/dev/null)/EFI/OC/OpenCore.efi" ]; then
+    ok "内置盘 EFI 里已有 OpenCore"
+  else
+    no "EFI 里没找到 OpenCore —— 按 3 写入"; [ -z "$next" ] && next="3"
+  fi
+
+  echo; echo "  第三步 · 驱动"
+  vram=$(vram_total); tgl=$(kext_ver AppleIntelTGLCompat); cur=$(cur_alcid)
+  case "$vram" in
+    *1536*|*2048*|*Dynamic*) ok "核显已加速：$vram" ;;
+    *) if [ -n "$tgl" ]; then warn "显存异常：${vram:-读不到}，按 1 复查"
+       else no "核显还没加速（显存 ${vram:-读不到}）—— 按 8"; [ -z "$next" ] && next="8"; fi ;;
+  esac
+  if has_output; then ok "声卡有输出设备（alcid：${cur:-默认}）"
+  else no "没有音频输出设备 —— 按 9 试 layout"; [ -z "$next" ] && next="9"; fi
+  hm=$(pmset -g 2>/dev/null | awk '/hibernatemode/{print $2}')
+  if [ "$hm" = "0" ]; then ok "睡眠已设为纯内存挂起"
+  else no "hibernatemode=${hm:-读不到}，按 9 选 4 改成 0"; [ -z "$next" ] && next="9"; fi
+
+  echo; echo "  第四步 · 系统设置"
+  tz=$(now_tz)
+  if [ "$tz" = "Asia/Shanghai" ]; then ok "时区已是 Asia/Shanghai"
+  else no "时区是 ${tz:-读不到} —— 按 4 改"; [ -z "$next" ] && next="4"; fi
+
+  echo; echo "  第五步 · 自检与存档"
+  wifi=$(networksetup -listallhardwareports 2>/dev/null | grep -A2 "Wi-Fi" | grep "Device" | awk '{print $2}')
+  if [ -n "$wifi" ] && ifconfig "$wifi" 2>/dev/null | grep -q "status: active"; then ok "Wi-Fi 已连接"
+  else warn "Wi-Fi 未连接（接口 ${wifi:-未识别}）"; fi
+  if system_profiler SPBluetoothDataType 2>/dev/null | grep -q "Bluetooth Power: On"; then ok "蓝牙已开启"
+  else warn "蓝牙开关没开"; fi
+  if [ -f "$REPORT" ] || ls "$HOME/Desktop/macOS单系统诊断报告"* >/dev/null 2>&1; then ok "已有诊断报告"
+  else warn "还没诊断报告 —— 建议按 7"; fi
+
+  echo; echo "  结论"
+  if [ -n "$next" ]; then echo "  ★ 现在请按 $next"
+  else ok "必做项全部完成，这台机器可以正常用了"; info "想留档按 7"; fi
+  echo "  标准顺序：3 写 EFI → 1 看现状 → 8 显卡驱动 → 9 声卡电源 → 4 时间 → 6 自检 → 7 存档"
+  pause
+}
+
 # ───────────────────────────────────────────── 主循环
 while true; do
   banner
+  echo "  ━━ 第一步 · 先看清现状 ━━"
   echo "  1) 系统概览与显卡加速检查"
   echo "  2) 磁盘布局（判断是不是真的单系统）"
+  echo
+  echo "  ━━ 第二步 · 写引导 ━━"
   echo "  3) 把 OpenCore EFI 写进内置盘  ★ 单系统必做"
-  echo "  4) 时间与时区"
-  echo "  5) 第三方 kext 加载情况"
-  echo "  6) 硬件自检（Wi-Fi/蓝牙/音频/电池）"
-  echo "  7) 生成诊断报告到桌面"
+  echo
+  echo "  ━━ 第三步 · 装驱动 ━━"
   echo "  8) 装 Intel Xe 显卡驱动（前提检查 + 一键安装）"
   echo "  9) 声卡与电源（layout 试错 + 修睡眠）"
+  echo
+  echo "  ━━ 第四步 · 系统设置 ━━"
+  echo "  4) 时间与时区"
+  echo
+  echo "  ━━ 第五步 · 自检与存档 ━━"
+  echo "  6) 硬件自检（Wi-Fi/蓝牙/音频/电池）"
+  echo "  5) 第三方 kext 加载情况"
+  echo "  7) 生成诊断报告到桌面"
+  echo
+  echo "  10) 我该按哪个？（按当前状态直接给下一步）"
   echo "  0) 退出"
   echo
-  printf "请选择 [0-9]："
+  printf "请选择 [0-10]："
   read -r choice
   case "$choice" in
     1) show_overview ;;
@@ -676,6 +741,7 @@ while true; do
     7) make_report ;;
     8) xe_graphics ;;
     9) sound_power ;;
+    10) checklist ;;
     0) echo "收工。"; exit 0 ;;
     *) echo "  只有 0-7。"; sleep 1 ;;
   esac
