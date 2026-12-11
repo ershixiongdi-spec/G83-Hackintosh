@@ -263,8 +263,21 @@ python macrecovery.py -b Mac-937A206F2EE63C01 -m 00000000000000000 \
 
 不装这两个包，会桌面纯白、鼠标卡顿、显卡无加速 —— `system_profiler SPDisplaysDataType` 显示 `No Kext Loaded`、VRAM 仅 7 MB。
 
-1. 安装 `WhateverXe-Graphics-0.4.6.pkg` 并重启
-2. 安装 `TGLDmic-HAL-startup-fix.pkg` 并重启
+1. 安装 [`WhateverXe-Graphics-0.4.6.pkg`](https://github.com/ershixiongdi-spec/G83-Hackintosh/releases/download/drivers/WhateverXe-Graphics-0.4.6.pkg) 并重启（95.4 MB）
+2. 安装 [`TGLDmic-HAL-startup-fix.pkg`](https://github.com/ershixiongdi-spec/G83-Hackintosh/releases/download/drivers/TGLDmic-HAL-startup-fix.pkg) 并重启（14.7 KB）
+
+两个包都已随本仓库一起备份（见右侧 Releases 的 `drivers`），上游哪天删仓库也不影响安装。装之前建议核对 SHA256，对得上再装：
+
+| 文件 | 大小 | SHA256 |
+| --- | --- | --- |
+| `WhateverXe-Graphics-0.4.6.pkg` | 95,417,440 B | `70d5045937c3d34dabf6c5b7faf001bec904f6c64b6c1d4d0d350bea62200933` |
+| `TGLDmic-HAL-startup-fix.pkg` | 14,665 B | `0aa031696de18870aca0a9c9e18ab7ab0923dfb0b4e941e723b913e198975f0c` |
+
+macOS 上核对：
+
+```bash
+shasum -a 256 WhateverXe-Graphics-0.4.6.pkg TGLDmic-HAL-startup-fix.pkg
+```
 
 成功后应显示：`Intel Iris Xe Graphics`、`VRAM 1536 MB`、`Metal 2`。
 
@@ -283,6 +296,11 @@ python macrecovery.py -b Mac-937A206F2EE63C01 -m 00000000000000000 \
 
 ## 更新记录
 
+### 驱动包入库存档 — 2026-12-12
+
+- `WhateverXe-Graphics-0.4.6.pkg`、`TGLDmic-HAL-startup-fix.pkg` 不再只给上游链接，已作为 `drivers` release 附件存进本仓库
+- 两个包补上大小与 SHA256，下载后可自行校验
+- 起因：上游仓库一旦删 release，装机的人就卡在「装完系统没显卡加速」这一步
 ### macOS启动安装助手 v1.5.0 — 2026-12-11
 
 - 底栏新增橙色「校验 U 盘」按钮：只读核对文件大小 → chunklist 分块（85 块）→ SHA256，不重写
