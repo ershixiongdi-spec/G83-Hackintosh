@@ -4,7 +4,7 @@ param([switch]$Elevated)
 
 $ErrorActionPreference = 'Continue'
 
-$script:Version  = '1.0.0'
+$script:Version  = '1.1.0'
 $script:BuildDate = '2026-12-11'
 $script:AppName  = '恢复盘制作助手'
 
@@ -131,6 +131,26 @@ function Test-Chunklist([string]$dmgPath, [string]$cnkPath) {
     }
 }
 
+function Get-DiskSpaceInfo {
+    $cPart = Get-Partition -DriveLetter C -ErrorAction Stop
+    $diskNo = $cPart.DiskNumber
+    $d = Get-Disk -Number $diskNo
+    $parts = Get-Partition -DiskNumber $diskNo -ErrorAction SilentlyContinue
+    $sumParts = ($parts | Measure-Object -Property Size -Sum).Sum
+    $sup = Get-PartitionSupportedSize -DriveLetter C
+    $v = Get-Volume -DriveLetter C
+    return [pscustomobject]@{
+        DiskNumber  = $diskNo
+        DiskTotalGB = [math]::Round($d.Size/1GB, 2)
+        CSizeGB     = [math]::Round($cPart.Size/1GB, 2)
+        CFreeGB     = [math]::Round($v.SizeRemaining/1GB, 2)
+        CMinGB      = [math]::Round($sup.SizeMin/1GB, 2)
+        MaxShrinkGB = [math]::Floor(($cPart.Size - $sup.SizeMin)/1GB)
+        UnallocGB   = [math]::Round(($d.Size - $sumParts)/1GB, 2)
+        Style       = $d.PartitionStyle
+    }
+}
+
 function New-RandomHex([int]$len) {
     $chars = '0123456789ABCDEF'.ToCharArray()
     $rng = [System.Security.Cryptography.RandomNumberGenerator]::Create()
@@ -231,7 +251,7 @@ function Save-AppleFile([string]$url, [string]$session, [string]$outFile, [scrip
 # ---------------------------------------------------------------- 窗体
 $form = New-Object System.Windows.Forms.Form
 $form.Text = $script:AppName + ' v' + $script:Version + ' — 写入 macOS 恢复镜像到 U 盘'
-$form.Size = New-Object System.Drawing.Size(920, 800)
+$form.Size = New-Object System.Drawing.Size(920, 920)
 $form.StartPosition = 'CenterScreen'
 $form.BackColor = [System.Drawing.Color]::FromArgb(248, 249, 251)
 $form.Font = New-Object System.Drawing.Font('Microsoft YaHei UI', 9)
@@ -364,10 +384,56 @@ $stateLbl.Size = New-Object System.Drawing.Size(860, 20)
 $stateLbl.ForeColor = [System.Drawing.Color]::FromArgb(51, 65, 85)
 $form.Controls.Add($stateLbl)
 
+# ---------------------------------------------------------------- 磁盘区
+$diskBox = New-Object System.Windows.Forms.GroupBox
+$diskBox.Text = '④ 磁盘空间（装 macOS 需要约 120 GB 未分配）'
+$diskBox.Location = New-Object System.Drawing.Point(18, 400)
+$diskBox.Size = New-Object System.Drawing.Size(866, 106)
+$diskBox.BackColor = [System.Drawing.Color]::White
+$form.Controls.Add($diskBox)
+
+$diskState = New-Object System.Windows.Forms.Label
+$diskState.Location = New-Object System.Drawing.Point(12, 22)
+$diskState.Size = New-Object System.Drawing.Size(560, 20)
+$diskState.Font = New-Object System.Drawing.Font('Microsoft YaHei UI', 10, [System.Drawing.FontStyle]::Bold)
+$diskBox.Controls.Add($diskState)
+
+$diskDetail = New-Object System.Windows.Forms.Label
+$diskDetail.Location = New-Object System.Drawing.Point(12, 46)
+$diskDetail.Size = New-Object System.Drawing.Size(836, 20)
+$diskDetail.ForeColor = [System.Drawing.Color]::FromArgb(100, 116, 139)
+$diskDetail.Font = New-Object System.Drawing.Font('Microsoft YaHei UI', 8)
+$diskBox.Controls.Add($diskDetail)
+
+$diskRefresh = New-Object System.Windows.Forms.Button
+$diskRefresh.Text = '重新检查'
+$diskRefresh.Location = New-Object System.Drawing.Point(580, 18)
+$diskRefresh.Size = New-Object System.Drawing.Size(90, 26)
+$diskRefresh.FlatStyle = 'Flat'
+$diskBox.Controls.Add($diskRefresh)
+
+$shrinkBtn = New-Object System.Windows.Forms.Button
+$shrinkBtn.Text = '压缩磁盘…'
+$shrinkBtn.Location = New-Object System.Drawing.Point(676, 18)
+$shrinkBtn.Size = New-Object System.Drawing.Size(176, 26)
+$shrinkBtn.FlatStyle = 'Flat'
+$shrinkBtn.BackColor = [System.Drawing.Color]::FromArgb(217, 119, 6)
+$shrinkBtn.ForeColor = [System.Drawing.Color]::White
+$shrinkBtn.Font = New-Object System.Drawing.Font('Microsoft YaHei UI', 9, [System.Drawing.FontStyle]::Bold)
+$diskBox.Controls.Add($shrinkBtn)
+
+$diskHint = New-Object System.Windows.Forms.Label
+$diskHint.Text = '压缩完不要新建分区，让 macOS 磁盘工具在安装时自己格式化'
+$diskHint.Location = New-Object System.Drawing.Point(12, 70)
+$diskHint.Size = New-Object System.Drawing.Size(836, 20)
+$diskHint.ForeColor = [System.Drawing.Color]::FromArgb(148, 163, 184)
+$diskHint.Font = New-Object System.Drawing.Font('Microsoft YaHei UI', 8)
+$diskBox.Controls.Add($diskHint)
+
 # ---------------------------------------------------------------- 日志
 $logBox = New-Object System.Windows.Forms.TextBox
-$logBox.Location = New-Object System.Drawing.Point(18, 400)
-$logBox.Size = New-Object System.Drawing.Size(866, 300)
+$logBox.Location = New-Object System.Drawing.Point(18, 514)
+$logBox.Size = New-Object System.Drawing.Size(866, 298)
 $logBox.Multiline = $true
 $logBox.ScrollBars = 'Vertical'
 $logBox.ReadOnly = $true
@@ -378,14 +444,14 @@ $form.Controls.Add($logBox)
 
 $docBtn = New-Object System.Windows.Forms.Button
 $docBtn.Text = '技术说明'
-$docBtn.Location = New-Object System.Drawing.Point(700, 708)
+$docBtn.Location = New-Object System.Drawing.Point(700, 822)
 $docBtn.Size = New-Object System.Drawing.Size(90, 30)
 $docBtn.FlatStyle = 'Flat'
 $form.Controls.Add($docBtn)
 
 $exitBtn = New-Object System.Windows.Forms.Button
 $exitBtn.Text = '退出'
-$exitBtn.Location = New-Object System.Drawing.Point(796, 708)
+$exitBtn.Location = New-Object System.Drawing.Point(796, 822)
 $exitBtn.Size = New-Object System.Drawing.Size(88, 30)
 $exitBtn.FlatStyle = 'Flat'
 $form.Controls.Add($exitBtn)
@@ -434,6 +500,157 @@ function Update-Usb {
     } else {
         foreach ($u in $script:UsbList) { [void]$usbCombo.Items.Add($u.Display) }
         $usbCombo.SelectedIndex = 0
+    }
+}
+
+function Update-Disk {
+    try {
+        $d = Get-DiskSpaceInfo
+        $script:DiskInfo = $d
+        $base = ('磁盘 {0} GB（{1}）｜C 盘 {2} GB，可用 {3} GB｜最多可压出 {4} GB｜当前未分配 {5} GB' -f `
+                $d.DiskTotalGB, $d.Style, $d.CSizeGB, $d.CFreeGB, $d.MaxShrinkGB, $d.UnallocGB)
+        if ($d.UnallocGB -ge 100) {
+            $diskState.Text = '✔ 空间已就绪（未分配 {0} GB）' -f $d.UnallocGB
+            $diskState.ForeColor = [System.Drawing.Color]::FromArgb(22, 163, 74)
+            $diskDetail.ForeColor = [System.Drawing.Color]::FromArgb(100, 116, 139)
+        } else {
+            $diskState.Text = '✘ C 盘未压缩，磁盘上没有给 macOS 留空间'
+            $diskState.ForeColor = [System.Drawing.Color]::FromArgb(220, 38, 38)
+            $diskDetail.ForeColor = [System.Drawing.Color]::FromArgb(185, 28, 28)
+        }
+        $diskDetail.Text = $base
+    } catch {
+        $script:DiskInfo = $null
+        $diskState.Text = '✘ 无法读取磁盘信息'
+        $diskState.ForeColor = [System.Drawing.Color]::FromArgb(220, 38, 38)
+        $diskDetail.Text = $_.Exception.Message
+    }
+}
+
+function Show-ShrinkDialog {
+    if (-not $script:DiskInfo) { Update-Disk }
+    $d = $script:DiskInfo
+    if (-not $d) { [void][System.Windows.Forms.MessageBox]::Show('无法读取磁盘信息，请以管理员身份运行。', '错误', 'OK', 'Error'); return }
+
+    $dlg = New-Object System.Windows.Forms.Form
+    $dlg.Text = '压缩 C 盘 — 给 macOS 腾空间'
+    $dlg.Size = New-Object System.Drawing.Size(520, 400)
+    $dlg.StartPosition = 'CenterParent'
+    $dlg.FormBorderStyle = 'FixedDialog'
+    $dlg.MaximizeBox = $false
+    $dlg.MinimizeBox = $false
+    $dlg.BackColor = [System.Drawing.Color]::FromArgb(248, 249, 251)
+    $dlg.Font = New-Object System.Drawing.Font('Microsoft YaHei UI', 9)
+
+    $info = New-Object System.Windows.Forms.Label
+    $info.Location = New-Object System.Drawing.Point(18, 16)
+    $info.Size = New-Object System.Drawing.Size(470, 96)
+    $info.ForeColor = [System.Drawing.Color]::FromArgb(51, 65, 85)
+    $info.Text = @"
+磁盘总容量：    $($d.DiskTotalGB) GB
+C 盘当前大小： $($d.CSizeGB) GB（可用 $($d.CFreeGB) GB）
+最多可压缩出： $($d.MaxShrinkGB) GB
+当前未分配：   $($d.UnallocGB) GB
+"@
+    $dlg.Controls.Add($info)
+
+    $lbl = New-Object System.Windows.Forms.Label
+    $lbl.Text = '要压缩出多少 GB 给 macOS？（建议 120）'
+    $lbl.Location = New-Object System.Drawing.Point(18, 122)
+    $lbl.Size = New-Object System.Drawing.Size(300, 20)
+    $dlg.Controls.Add($lbl)
+
+    $tb = New-Object System.Windows.Forms.TextBox
+    $tb.Location = New-Object System.Drawing.Point(18, 146)
+    $tb.Size = New-Object System.Drawing.Size(100, 24)
+    $tb.Text = $(if ($d.MaxShrinkGB -ge 120) { '120' } else { [string]$d.MaxShrinkGB })
+    $tb.TextAlign = 'Center'
+    $dlg.Controls.Add($tb)
+
+    $unit = New-Object System.Windows.Forms.Label
+    $unit.Text = 'GB'
+    $unit.Location = New-Object System.Drawing.Point(124, 150)
+    $unit.Size = New-Object System.Drawing.Size(40, 20)
+    $dlg.Controls.Add($unit)
+
+    $prev = New-Object System.Windows.Forms.Label
+    $prev.Location = New-Object System.Drawing.Point(18, 182)
+    $prev.Size = New-Object System.Drawing.Size(470, 60)
+    $prev.ForeColor = [System.Drawing.Color]::FromArgb(100, 116, 139)
+    $prev.Font = New-Object System.Drawing.Font('Microsoft YaHei UI', 8)
+    $dlg.Controls.Add($prev)
+
+    $upd = {
+        $g = 0
+        if ([int]::TryParse($tb.Text.Trim(), [ref]$g)) {
+            $after = $d.CSizeGB - $g
+            $prev.Text = ('压缩后：C 盘约 {0} GB，未分配约 {1} GB' + "`r`n" + '压缩完不要新建分区，让 macOS 安装器的磁盘工具自己抹成 APFS。') -f [math]::Round($after,1), ($d.UnallocGB + $g)
+        } else { $prev.Text = '请输入整数 GB' }
+    }
+    $tb.Add_TextChanged($upd)
+    & $upd
+
+    $ok = New-Object System.Windows.Forms.Button
+    $ok.Text = '开始压缩'
+    $ok.Location = New-Object System.Drawing.Point(300, 300)
+    $ok.Size = New-Object System.Drawing.Size(96, 32)
+    $ok.BackColor = [System.Drawing.Color]::FromArgb(217, 119, 6)
+    $ok.ForeColor = [System.Drawing.Color]::White
+    $ok.FlatStyle = 'Flat'
+    $dlg.Controls.Add($ok)
+
+    $cancel = New-Object System.Windows.Forms.Button
+    $cancel.Text = '取消'
+    $cancel.Location = New-Object System.Drawing.Point(404, 300)
+    $cancel.Size = New-Object System.Drawing.Size(84, 32)
+    $cancel.FlatStyle = 'Flat'
+    $cancel.Add_Click({ $dlg.Close() })
+    $dlg.Controls.Add($cancel)
+    $dlg.CancelButton = $cancel
+
+    $ok.Add_Click({
+        $g = 0
+        if (-not [int]::TryParse($tb.Text.Trim(), [ref]$g)) {
+            [void][System.Windows.Forms.MessageBox]::Show('请输入整数 GB。', '输入有误', 'OK', 'Warning'); return
+        }
+        if ($g -lt 10) { [void][System.Windows.Forms.MessageBox]::Show('至少压缩 10 GB。', '输入有误', 'OK', 'Warning'); return }
+        if ($g -gt $d.MaxShrinkGB) {
+            [void][System.Windows.Forms.MessageBox]::Show(('最多只能压出 {0} GB。' + "`r`n`r`n" + '想压更多，先在管理员 CMD 里执行 powercfg /h off 关闭休眠，或临时把虚拟内存移到别的盘，然后重新检查。') -f $d.MaxShrinkGB, '超过上限', 'OK', 'Warning')
+            return
+        }
+        $after = [math]::Round($d.CSizeGB - $g, 1)
+        $q = ('即将把 C 盘从 {0} GB 压缩到 {1} GB，腾出 {2} GB 未分配空间。' + "`r`n`r`n" + '这是磁盘分区调整，通常需要几十秒。确认继续吗？') -f $d.CSizeGB, $after, $g
+        if ([System.Windows.Forms.MessageBox]::Show($q, '确认压缩', 'YesNo', 'Warning') -ne 'Yes') { return }
+        $dlg.Tag = $g
+        $dlg.Close()
+    })
+
+    [void]$dlg.ShowDialog($form)
+    if ($dlg.Tag) { Invoke-Shrink ([int]$dlg.Tag) }
+}
+
+function Invoke-Shrink([int]$gb) {
+    if ($script:Busy) { return }
+    $script:Busy = $true
+    $shrinkBtn.Enabled = $false
+    try {
+        Write-Log ('开始压缩 C 盘，目标腾出 ' + $gb + ' GB...')
+        $c = Get-Partition -DriveLetter C
+        $newSize = $c.Size - ($gb * 1GB)
+        $sup = Get-PartitionSupportedSize -DriveLetter C
+        if ($newSize -lt $sup.SizeMin) { throw ('目标大小小于系统允许的最小值 ' + [math]::Round($sup.SizeMin/1GB,1) + ' GB') }
+        Resize-Partition -DriveLetter C -Size $newSize
+        Write-Log '   压缩完成'
+        Update-Disk
+        $d = $script:DiskInfo
+        Write-Log ('   现在：C 盘 ' + $d.CSizeGB + ' GB，未分配 ' + $d.UnallocGB + ' GB')
+        [void][System.Windows.Forms.MessageBox]::Show(('压缩成功。' + "`r`n`r`n" + 'C 盘：{0} GB' + "`r`n" + '未分配：{1} GB' + "`r`n`r`n" + '请不要在磁盘管理里给这块空间分区，留给 macOS 安装器。') -f $d.CSizeGB, $d.UnallocGB, '完成', 'OK', 'Information')
+    } catch {
+        Write-Log ('【压缩失败】' + $_.Exception.Message)
+        [void][System.Windows.Forms.MessageBox]::Show($_.Exception.Message, '压缩失败', 'OK', 'Error')
+    } finally {
+        $script:Busy = $false
+        $shrinkBtn.Enabled = $true
     }
 }
 
@@ -674,6 +891,8 @@ $usbRefresh.Add_Click({ Update-Usb; Write-Log ('检测到 ' + $script:UsbList.Co
 $goBtn.Add_Click({ Invoke-Write })
 $dlBtn.Add_Click({ Invoke-Download })
 $exitBtn.Add_Click({ $form.Close() })
+$diskRefresh.Add_Click({ Update-Disk; Write-Log ('磁盘检查：未分配 ' + $script:DiskInfo.UnallocGB + ' GB') })
+$shrinkBtn.Add_Click({ Show-ShrinkDialog })
 
 $pickBtn.Add_Click({
     $ofd = New-Object System.Windows.Forms.OpenFileDialog
@@ -699,8 +918,16 @@ $form.Add_Shown({
     Write-Log ($script:AppName + ' v' + $script:Version + '（构建 ' + $script:BuildDate + '）已启动')
     Update-Image
     Update-Usb
+    Update-Disk
     if ($script:ImageDir) { Write-Log ('镜像就绪：' + $script:ImageDir.Dmg) } else { Write-Log '未找到镜像，可点「自动下载」' }
     Write-Log ('检测到 ' + $script:UsbList.Count + ' 个可写 U 盘')
+    if ($script:DiskInfo) {
+        if ($script:DiskInfo.UnallocGB -ge 100) {
+            Write-Log ('磁盘已就绪，未分配 ' + $script:DiskInfo.UnallocGB + ' GB')
+        } else {
+            Write-Log ('【注意】C 盘未压缩，未分配只有 ' + $script:DiskInfo.UnallocGB + ' GB。装 macOS 前请点「压缩磁盘…」腾出约 120 GB。')
+        }
+    }
 })
 
 $form.Add_FormClosing({
