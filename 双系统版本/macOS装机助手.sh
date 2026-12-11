@@ -1,6 +1,6 @@
 #!/bin/bash
 # ============================================================
-#  macOS装机助手 v1.4.0
+#  macOS装机助手 v1.5.0
 #  dynabook G83 / i5-1145G7 黑苹果 · macOS 侧检查与收尾工具
 #
 #  用法（FAT32 的 U 盘拷不进执行权限，必须先拷到桌面）：
@@ -12,7 +12,7 @@
 #    或直接：  bash ~/Desktop/macOS装机助手.sh
 # ============================================================
 
-VERSION="1.4.0"
+VERSION="1.5.0"
 LINE="────────────────────────────────────────────────────────"
 
 c_reset="\033[0m"; c_red="\033[31m"; c_grn="\033[32m"
@@ -279,7 +279,7 @@ show_kext() {
             warn "WhateverXe 已在跑，但图形驱动没绑定 —— 还没装 WhateverXe-Graphics 安装包"
             info "配套关系：WhateverXe 0.8.7 ↔ WhateverXe-Graphics 0.4.6"
             info "boot-args：$(bootargs_now)"
-            info "直接回主菜单按 9，会先查 injector / boot-args / SIP，再一键装"
+            info "直接回主菜单按 4，会先查 injector / boot-args / SIP，再一键装"
             info "装完必须重启，重启后再回来看这一项"
         fi
     elif echo "$ks" | grep -q "WhateverGreen"; then
@@ -335,7 +335,7 @@ check_hw() {
         ok "有默认输出设备"
     else
         bad "没有任何输出设备（只有麦克风）—— 声卡 layout-id 对不上"
-        info "回主菜单按 10，可以逐个试 layout，不用手敲命令"
+        info "回主菜单按 5，可以逐个试 layout，不用手敲命令"
     fi
 
     printf "\n%b电池%b\n" "$c_bold" "$c_reset"
@@ -351,7 +351,7 @@ check_hw() {
     hm=$(pmset -g 2>/dev/null | awk '/hibernatemode/{print $2}')
     info "hibernatemode：${hm:-读不到}"
     if [ "$hm" = "3" ]; then
-        warn "3 是笔记本默认的「休眠到磁盘」，黑苹果容易唤醒黑屏 —— 建议按 10 改成 0"
+        warn "3 是笔记本默认的「休眠到磁盘」，黑苹果容易唤醒黑屏 —— 建议按 5 改成 0"
     fi
     pause_it
 }
@@ -617,7 +617,7 @@ xe_graphics() {
         ok "安装成功"
         printf "\n%b现在必须重启，不重启驱动不生效%b\n" "$c_bold" "$c_reset"
         info "重启后回主菜单按 1：显存应显示 1536 MB，Metal 支持那一栏应不再是空"
-        info "如果还是 7 MB，按 8 生成诊断报告发我"
+        info "如果还是 7 MB，按 10 生成诊断报告发我"
         printf "\n马上重启？(y/N) "
         read -r r
         case "$r" in y|Y) sudo shutdown -r now ;; *) info "记得自己重启一次" ;; esac
@@ -677,7 +677,7 @@ xe_fix_injector() {
 
     if plutil -lint "$cfg" >/dev/null 2>&1 && plutil -convert xml1 -o - "$cfg" 2>/dev/null | grep -q "AMFIAnchorInjector"; then
         ok "Kernel → Add 已加上 AMFIAnchorInjector.kext（排在第 $cnt 位，在 AMFIAnchor 之后）"
-        info "重启一次让 injector 生效，再回来按 9 装显卡驱动"
+        info "重启一次让 injector 生效，再回来按 4 装显卡驱动"
     else
         cp "$bak" "$cfg" 2>/dev/null
         bad "自动改 config.plist 没成功，已还原成原样，系统不受影响"
@@ -761,7 +761,7 @@ set_alcid() {
 
     if plutil -lint "$cfg" >/dev/null 2>&1 && plutil -convert xml1 -o - "$cfg" 2>/dev/null | grep -q "alcid=${id}"; then
         ok "boot-args 已改成 alcid=${id}"
-        info "重启后生效：重启完按 6 看有没有「内置扬声器」"
+        info "重启后生效：重启完按 7 看有没有「内置扬声器」"
         return 0
     fi
     cp "$bak" "$cfg" 2>/dev/null
@@ -842,7 +842,7 @@ sound_power() {
                 set_alcid "$next"
                 printf "\n现在重启去试？(y/N) "
                 read -r rr
-                case "$rr" in y|Y) sudo shutdown -r now ;; *) info "手动重启后按 6 检查输出设备" ;; esac
+                case "$rr" in y|Y) sudo shutdown -r now ;; *) info "手动重启后按 7 检查输出设备" ;; esac
                 ;;
             4)
                 sudo pmset -a hibernatemode 0 standby 0 autopoweroff 0 >/dev/null 2>&1
@@ -883,19 +883,19 @@ checklist() {
     case "$vram" in
         *1536*|*2048*|*Dynamic*) ok "核显已加速：$vram" ;;
         *) if [ -n "$tgl" ]; then warn "驱动在跑但显存异常：${vram:-读不到}，按 1 复查"
-           else bad "核显还没加速（显存 ${vram:-读不到}）—— 按 9"; [ -z "$next" ] && next="9"; fi ;;
+           else bad "核显还没加速（显存 ${vram:-读不到}）—— 按 4"; [ -z "$next" ] && next="4"; fi ;;
     esac
     cur=$(cur_alcid)
     if has_output; then
         ok "声卡有输出设备（alcid：${cur:-默认}）"
     else
-        bad "没有音频输出设备 —— 按 10 试 layout"; [ -z "$next" ] && next="10"
+        bad "没有音频输出设备 —— 按 5 试 layout"; [ -z "$next" ] && next="5"
     fi
     hm=$(pmset -g 2>/dev/null | awk '/hibernatemode/{print $2}')
     if [ "$hm" = "0" ]; then
         ok "睡眠已设为纯内存挂起（hibernatemode 0）"
     else
-        bad "hibernatemode=${hm:-读不到}，按 10 选 4 改成 0"; [ -z "$next" ] && next="10"
+        bad "hibernatemode=${hm:-读不到}，按 5 选 4 改成 0"; [ -z "$next" ] && next="5"
     fi
 
     printf "\n%b第四步 · 系统设置%b\n" "$c_bold" "$c_reset"
@@ -903,7 +903,7 @@ checklist() {
     if [ "$tz" = "Asia/Shanghai" ]; then
         ok "时区已是 Asia/Shanghai"
     else
-        bad "时区是 ${tz:-读不到} —— 按 4 改成 Asia/Shanghai"; [ -z "$next" ] && next="4"
+        bad "时区是 ${tz:-读不到} —— 按 6 改成 Asia/Shanghai"; [ -z "$next" ] && next="6"
     fi
 
     printf "\n%b第五步 · 自检与存档%b\n" "$c_bold" "$c_reset"
@@ -911,17 +911,17 @@ checklist() {
     if [ -n "$wifi" ] && ifconfig "$wifi" 2>/dev/null | grep -q "status: active"; then
         ok "Wi-Fi 已连接"
     else
-        warn "Wi-Fi 未连接（接口 ${wifi:-未识别}）—— 系统设置里连个热点，或按 6 复查"
+        warn "Wi-Fi 未连接（接口 ${wifi:-未识别}）—— 系统设置里连个热点，或按 7 复查"
     fi
     if system_profiler SPBluetoothDataType 2>/dev/null | grep -q "Bluetooth Power: On"; then
         ok "蓝牙已开启"
     else
-        warn "蓝牙开关没开 —— 控制中心打开，或按 6 复查"
+        warn "蓝牙开关没开 —— 控制中心打开，或按 7 复查"
     fi
     if ls "$HOME/Desktop/macOS诊断报告_"* >/dev/null 2>&1; then
         ok "桌面已有诊断报告"
     else
-        warn "还没有诊断报告 —— 建议按 8 存一份"
+        warn "还没有诊断报告 —— 建议按 10 存一份"
     fi
 
     printf "\n%b结论%b\n" "$c_bold" "$c_reset"
@@ -929,9 +929,9 @@ checklist() {
         printf "  ${c_bold}${c_yel}现在请按 %s${c_reset}\n" "$next"
     else
         ok "必做项全部完成，这台机器可以正常用了"
-        info "想留档按 8；想复查驱动按 5"
+        info "想留档按 10；想复查 kext 按 8"
     fi
-    printf "\n  %b标准顺序%b：3 备份 → 1 看现状 → 9 显卡驱动 → 10 声卡电源 → 4 时间 → 6 自检 → 7 微调 → 8 存档\n" "$c_cyan" "$c_reset"
+    printf "\n  %b顺序就是编号%b：1 概览 → 2 磁盘 → 3 备份 → 4 显卡 → 5 声卡 → 6 时间 → 7 自检 → 8 kext → 9 微调 → 10 存档\n" "$c_cyan" "$c_reset"
     pause_it
 }
 
@@ -948,27 +948,20 @@ main_menu() {
     say "${c_reset}"
     say "  当前：$(sw_vers -productVersion 2>/dev/null)　机型：$(sysctl -n hw.model 2>/dev/null)"
     printf "\n"
-    say "  ${c_cyan}━━ 第一步 · 先看清现状 ━━${c_reset}"
+    say "  ${c_cyan}顺序就是编号，从 1 按到 10 即可${c_reset}"
+    printf "\n"
     say "  ${c_bold}1${c_reset}) 系统概览与显卡加速检查"
     say "  ${c_bold}2${c_reset}) 磁盘布局（看双系统分区是否正确）"
-    printf "\n"
-    say "  ${c_cyan}━━ 第二步 · 先备份再动手 ━━${c_reset}"
     say "  ${c_bold}3${c_reset}) OpenCore EFI 检查 + 备份到桌面${c_yel}   ★必做${c_reset}"
+    say "  ${c_bold}4${c_reset}) 装 Intel Xe 显卡驱动（前提检查 + 一键安装）"
+    say "  ${c_bold}5${c_reset}) 声卡与电源（layout 试错 + 修睡眠）"
+    say "  ${c_bold}6${c_reset}) 时间时区修复（双系统必做）"
+    say "  ${c_bold}7${c_reset}) 硬件功能自检（Wi-Fi/蓝牙/音频/电池）"
+    say "  ${c_bold}8${c_reset}) 第三方 kext 加载情况"
+    say "  ${c_bold}9${c_reset}) 常用系统调整"
+    say "  ${c_bold}10${c_reset}) 生成诊断报告到桌面"
     printf "\n"
-    say "  ${c_cyan}━━ 第三步 · 装驱动 ━━${c_reset}"
-    say "  ${c_bold}9${c_reset}) 装 Intel Xe 显卡驱动（前提检查 + 一键安装）"
-    say "  ${c_bold}10${c_reset}) 声卡与电源（layout 试错 + 修睡眠）"
-    printf "\n"
-    say "  ${c_cyan}━━ 第四步 · 系统设置 ━━${c_reset}"
-    say "  ${c_bold}4${c_reset}) 时间时区修复（双系统必做）"
-    say "  ${c_bold}7${c_reset}) 常用系统调整"
-    printf "\n"
-    say "  ${c_cyan}━━ 第五步 · 自检与存档 ━━${c_reset}"
-    say "  ${c_bold}6${c_reset}) 硬件功能自检（Wi-Fi/蓝牙/音频/电池）"
-    say "  ${c_bold}5${c_reset}) 第三方 kext 加载情况"
-    say "  ${c_bold}8${c_reset}) 生成诊断报告到桌面"
-    printf "\n"
-    say "  ${c_bold}11${c_reset}) ${c_yel}我该按哪个？${c_reset}（按当前状态直接给下一步）"
+    say "  ${c_bold}11${c_reset}) ${c_yel}我该按哪个？${c_reset}（体检一遍，直接告诉你下一步按几）"
     say "  ${c_bold}0${c_reset}) 退出"
     printf "\n请选择 [0-11]："
 }
@@ -980,13 +973,13 @@ while true; do
         1) show_overview ;;
         2) show_disk ;;
         3) check_efi ;;
-        4) fix_time ;;
-        5) show_kext ;;
-        6) check_hw ;;
-        7) tweaks ;;
-        8) make_report ;;
-        9) xe_graphics ;;
-        10) sound_power ;;
+        4) xe_graphics ;;
+        5) sound_power ;;
+        6) fix_time ;;
+        7) check_hw ;;
+        8) show_kext ;;
+        9) tweaks ;;
+        10) make_report ;;
         11) checklist ;;
         0) printf "\n收工。\n"; exit 0 ;;
         *) printf "\n${c_red}无效选项${c_reset}\n"; sleep 1 ;;
