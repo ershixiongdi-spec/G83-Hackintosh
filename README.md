@@ -1,6 +1,6 @@
 # G83-Hackintosh
 
-**当前版本：v1.1.0** ｜ 构建日期：2026-12-11 ｜ [更新记录](#更新记录)
+**当前版本：v1.2.0** ｜ 构建日期：2026-12-11 ｜ [更新记录](#更新记录)
 
 dynabook G83（i5-1145G7 / Tiger Lake）黑苹果 **OpenCore EFI 部署助手** —— 图形化一键脚本。
 
@@ -98,6 +98,58 @@ dynabook G83（i5-1145G7 / Tiger Lake）黑苹果 **OpenCore EFI 部署助手** 
 
 ---
 
+## 七步之后：安装前必读
+
+**七步全绿只代表「引导」搭好了**——EFI 进了 ESP、OpenCore 启动项建好、顺序设对。真正开始装 macOS 之前，还差两样东西。工具右下角有 **「安装必读」** 按钮，完整内容都在里面（可一键复制）。
+
+### 第一步：给 macOS 腾空间
+
+- 建议把 C 盘从 237 GB 压到 115 GB 左右，空出 **约 120 GB 未分配空间**
+- 压缩完**不要新建分区**，让磁盘工具在安装时自己格式化
+- 操作路径：`Win+X` → 磁盘管理 → 右键 C 盘 → 压缩卷 → 输入 `122880`（单位 MB）
+- 如果压缩上限不到 120 GB，先关闭休眠（管理员 CMD 执行 `powercfg /h off`）再试
+
+### 第二步：准备恢复镜像
+
+需要一个约 **884 MB** 的 `BaseSystem.dmg` + `BaseSystem.chunklist`，放在 `com.apple.recovery.boot` 文件夹里（文件夹名一个字都不能改）。
+
+**本机 ESP 只有 256 MB，装不下**，所以只能另找地方放：
+
+**方案 A｜U 盘（推荐）**
+
+- 8 GB 以上 U 盘，格式化为 FAT32
+- 根目录建 `com.apple.recovery.boot`，把两个文件放进去
+- 插着开机，OpenCore 选单里就会出现「macOS Base System」
+- 做完 U 盘还能留着备用，不动机器上任何分区
+
+**方案 B｜内置小分区**
+
+- 在压缩出来的空间尾部划一个 1.2 GB 的 FAT32 分区，卷标 `OCRECOVERY`
+- 跟之前那台 G83 的做法一样，把 `com.apple.recovery.boot` 放进去
+- 不占 U 盘，但要在 Windows 里多一次分区操作
+
+### 然后才开始装
+
+重启 → 开机按 **F12** → 选 OpenCore → 选「macOS Base System」→ 进入恢复环境 → 磁盘工具 → 把 120 GB 未分配空间抹成 **APFS** → 开始安装。
+
+### 两条必须记住的
+
+1. **安装器里只能选「未分配的空间」**。它和 Windows 的 C 盘（显示为主分区 1xx GB）只差不到 1 GB，看错就全没了。如果弹出「需要格式化此分区」，立刻取消，说明选错了。
+2. **装完 macOS 后，Windows 会把自己排回第一启动项**，需要重新跑本工具的第 ⑦ 步，把 OpenCore 调回第一顺位，否则开机会直接进 Windows。
+
+### 恢复镜像怎么下
+
+用 OpenCorePkg 自带的 `macrecovery`。以 Sequoia 15.8 为例：
+
+```
+cd OpenCorePkg\Utilities\macrecovery
+python macrecovery.py -b Mac-937A206F2EE63C01 -m 00000000000000000 -o com.apple.recovery.boot -n BaseSystem download
+```
+
+下载完成后脚本会自动做分块校验，输出 `Image verification complete!` 才算成功。
+
+---
+
 ## 装完系统后必做的两件事
 
 不装这两个包，会出现 **桌面纯白、鼠标卡顿、显卡无加速**——`system_profiler SPDisplaysDataType` 显示 `No Kext Loaded`、VRAM 仅 7 MB。
@@ -118,6 +170,14 @@ dynabook G83（i5-1145G7 / Tiger Lake）黑苹果 **OpenCore EFI 部署助手** 
 ---
 
 ## 更新记录
+
+### v1.2.0 — 2026-12-11
+
+**新增**
+
+- **「安装必读」弹窗**：右下角新增按钮，写明七步之后还差什么——压缩磁盘腾出 120 GB、准备恢复镜像、U 盘与内置小分区两种方案、装机顺序、两条防误删警告
+- 弹窗内提供「复制全文」，日志里七步全绿时自动提示还有两步没做（只提示一次）
+- README 增加「七步之后：安装前必读」章节，含 `macrecovery` 下载命令
 
 ### v1.1.0 — 2026-12-11
 
