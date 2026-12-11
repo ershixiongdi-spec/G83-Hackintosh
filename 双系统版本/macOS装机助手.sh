@@ -1,6 +1,6 @@
 #!/bin/bash
 # ============================================================
-#  macOS装机助手 v1.3.0
+#  macOS装机助手 v1.4.0
 #  dynabook G83 / i5-1145G7 黑苹果 · macOS 侧检查与收尾工具
 #
 #  用法（FAT32 的 U 盘拷不进执行权限，必须先拷到桌面）：
@@ -12,7 +12,7 @@
 #    或直接：  bash ~/Desktop/macOS装机助手.sh
 # ============================================================
 
-VERSION="1.3.0"
+VERSION="1.4.0"
 LINE="────────────────────────────────────────────────────────"
 
 c_reset="\033[0m"; c_red="\033[31m"; c_grn="\033[32m"
@@ -856,6 +856,85 @@ sound_power() {
     done
 }
 
+# ────────────────────────────── 11. 我该按哪个
+now_tz() {
+    readlink /etc/localtime 2>/dev/null | sed 's|.*zoneinfo/||'
+}
+
+checklist() {
+    head1 "十一、我该按哪个？（按当前状态给下一步）"
+    say "脚本按装机顺序分五步，下面逐项体检；第一条打 ✘ 的就是你现在该按的。"
+    local vram tgl hm tz wifi next cur
+    next=""
+
+    printf "\n%b第一步 · 了解现状%b\n" "$c_bold" "$c_reset"
+    ok "已进桌面：macOS $(sw_vers -productVersion)　机型 $(sysctl -n hw.model)"
+
+    printf "\n%b第二步 · EFI 备份%b\n" "$c_bold" "$c_reset"
+    if ls -d "$HOME/Desktop/EFI备份_"* >/dev/null 2>&1; then
+        ok "桌面已有备份：$(ls -d "$HOME/Desktop/EFI备份_"* | tail -1 | sed 's|.*/||')"
+    else
+        bad "桌面还没有 EFI 备份 —— 动手前先按 3"
+        [ -z "$next" ] && next="3"
+    fi
+
+    printf "\n%b第三步 · 驱动%b\n" "$c_bold" "$c_reset"
+    vram=$(vram_total); tgl=$(kext_ver AppleIntelTGLCompat)
+    case "$vram" in
+        *1536*|*2048*|*Dynamic*) ok "核显已加速：$vram" ;;
+        *) if [ -n "$tgl" ]; then warn "驱动在跑但显存异常：${vram:-读不到}，按 1 复查"
+           else bad "核显还没加速（显存 ${vram:-读不到}）—— 按 9"; [ -z "$next" ] && next="9"; fi ;;
+    esac
+    cur=$(cur_alcid)
+    if has_output; then
+        ok "声卡有输出设备（alcid：${cur:-默认}）"
+    else
+        bad "没有音频输出设备 —— 按 10 试 layout"; [ -z "$next" ] && next="10"
+    fi
+    hm=$(pmset -g 2>/dev/null | awk '/hibernatemode/{print $2}')
+    if [ "$hm" = "0" ]; then
+        ok "睡眠已设为纯内存挂起（hibernatemode 0）"
+    else
+        bad "hibernatemode=${hm:-读不到}，按 10 选 4 改成 0"; [ -z "$next" ] && next="10"
+    fi
+
+    printf "\n%b第四步 · 系统设置%b\n" "$c_bold" "$c_reset"
+    tz=$(now_tz)
+    if [ "$tz" = "Asia/Shanghai" ]; then
+        ok "时区已是 Asia/Shanghai"
+    else
+        bad "时区是 ${tz:-读不到} —— 按 4 改成 Asia/Shanghai"; [ -z "$next" ] && next="4"
+    fi
+
+    printf "\n%b第五步 · 自检与存档%b\n" "$c_bold" "$c_reset"
+    wifi=$(networksetup -listallhardwareports 2>/dev/null | grep -A2 "Wi-Fi" | grep "Device" | awk '{print $2}')
+    if [ -n "$wifi" ] && ifconfig "$wifi" 2>/dev/null | grep -q "status: active"; then
+        ok "Wi-Fi 已连接"
+    else
+        warn "Wi-Fi 未连接（接口 ${wifi:-未识别}）—— 系统设置里连个热点，或按 6 复查"
+    fi
+    if system_profiler SPBluetoothDataType 2>/dev/null | grep -q "Bluetooth Power: On"; then
+        ok "蓝牙已开启"
+    else
+        warn "蓝牙开关没开 —— 控制中心打开，或按 6 复查"
+    fi
+    if ls "$HOME/Desktop/macOS诊断报告_"* >/dev/null 2>&1; then
+        ok "桌面已有诊断报告"
+    else
+        warn "还没有诊断报告 —— 建议按 8 存一份"
+    fi
+
+    printf "\n%b结论%b\n" "$c_bold" "$c_reset"
+    if [ -n "$next" ]; then
+        printf "  ${c_bold}${c_yel}现在请按 %s${c_reset}\n" "$next"
+    else
+        ok "必做项全部完成，这台机器可以正常用了"
+        info "想留档按 8；想复查驱动按 5"
+    fi
+    printf "\n  %b标准顺序%b：3 备份 → 1 看现状 → 9 显卡驱动 → 10 声卡电源 → 4 时间 → 6 自检 → 7 微调 → 8 存档\n" "$c_cyan" "$c_reset"
+    pause_it
+}
+
 # ────────────────────────────── 主菜单
 main_menu() {
     clear
@@ -869,18 +948,29 @@ main_menu() {
     say "${c_reset}"
     say "  当前：$(sw_vers -productVersion 2>/dev/null)　机型：$(sysctl -n hw.model 2>/dev/null)"
     printf "\n"
+    say "  ${c_cyan}━━ 第一步 · 先看清现状 ━━${c_reset}"
     say "  ${c_bold}1${c_reset}) 系统概览与显卡加速检查"
     say "  ${c_bold}2${c_reset}) 磁盘布局（看双系统分区是否正确）"
-    say "  ${c_bold}3${c_reset}) OpenCore EFI 检查 + 备份到桌面"
-    say "  ${c_bold}4${c_reset}) 时间时区修复（双系统必做）"
-    say "  ${c_bold}5${c_reset}) 第三方 kext 加载情况"
-    say "  ${c_bold}6${c_reset}) 硬件功能自检（Wi-Fi/蓝牙/音频/电池）"
-    say "  ${c_bold}7${c_reset}) 常用系统调整"
-    say "  ${c_bold}8${c_reset}) 生成诊断报告到桌面"
+    printf "\n"
+    say "  ${c_cyan}━━ 第二步 · 先备份再动手 ━━${c_reset}"
+    say "  ${c_bold}3${c_reset}) OpenCore EFI 检查 + 备份到桌面${c_yel}   ★必做${c_reset}"
+    printf "\n"
+    say "  ${c_cyan}━━ 第三步 · 装驱动 ━━${c_reset}"
     say "  ${c_bold}9${c_reset}) 装 Intel Xe 显卡驱动（前提检查 + 一键安装）"
     say "  ${c_bold}10${c_reset}) 声卡与电源（layout 试错 + 修睡眠）"
+    printf "\n"
+    say "  ${c_cyan}━━ 第四步 · 系统设置 ━━${c_reset}"
+    say "  ${c_bold}4${c_reset}) 时间时区修复（双系统必做）"
+    say "  ${c_bold}7${c_reset}) 常用系统调整"
+    printf "\n"
+    say "  ${c_cyan}━━ 第五步 · 自检与存档 ━━${c_reset}"
+    say "  ${c_bold}6${c_reset}) 硬件功能自检（Wi-Fi/蓝牙/音频/电池）"
+    say "  ${c_bold}5${c_reset}) 第三方 kext 加载情况"
+    say "  ${c_bold}8${c_reset}) 生成诊断报告到桌面"
+    printf "\n"
+    say "  ${c_bold}11${c_reset}) ${c_yel}我该按哪个？${c_reset}（按当前状态直接给下一步）"
     say "  ${c_bold}0${c_reset}) 退出"
-    printf "\n请选择 [0-10]："
+    printf "\n请选择 [0-11]："
 }
 
 while true; do
@@ -897,6 +987,7 @@ while true; do
         8) make_report ;;
         9) xe_graphics ;;
         10) sound_power ;;
+        11) checklist ;;
         0) printf "\n收工。\n"; exit 0 ;;
         *) printf "\n${c_red}无效选项${c_reset}\n"; sleep 1 ;;
     esac
