@@ -98,9 +98,22 @@ dynabook G83（i5-1145G7 / Tiger Lake）黑苹果 **OpenCore EFI 部署助手** 
 
 ---
 
-## 配套工具：恢复盘制作助手（v1.1.0）
+## 配套工具：恢复盘制作助手（v1.2.0）
 
 仓库里的 `恢复盘制作助手.ps1` + `启动恢复盘助手.cmd` 是同一套界面的姊妹工具：上半部分解决「恢复镜像怎么写进 U 盘」，下半部分解决「C 盘怎么压缩」。
+
+**只动 U 盘，不碰本机磁盘**
+
+- 列表只收 `BusType = USB` 的磁盘，本机 NVMe / SATA / 虚拟盘**根本不会出现**在候选里
+- 点写入前会**重新拿磁盘对象复核一次**，只要总线类型不是 USB、或带 `IsBoot` / `IsSystem` 标记，立即拦截并在日志里写明原因
+- C 盘压缩功能同样有反向保护：如果 C 盘恰好位于 USB 设备上，直接拒绝
+- 已用 7 组用例验证：本机 NVMe、本机 SATA、USB 3.7 GB、USB 7.9 GB、USB 8.0 GB、USB 117 GB、设备拔出后
+
+**容量门槛 8 GB**
+
+- 小于 8 GB 的 U 盘在列表里直接标红：`E:  3.72 GB  FAT32  ⚠ 小于 8 GB，无法制作`
+- 点写入会被拦下，弹窗说明「恢复镜像 884 MB，但镜像、校验文件与 FAT32 簇开销加起来至少要 8 GB 才稳妥」
+- 如果插的盘全部小于 8 GB，下方红字会整体提示换盘
 
 **它能做什么**
 
@@ -108,6 +121,7 @@ dynabook G83（i5-1145G7 / Tiger Lake）黑苹果 **OpenCore EFI 部署助手** 
 - 自动扫描桌面 / 下载 / 脚本目录找 `BaseSystem.dmg` + `BaseSystem.chunklist`，找不到会提示
 - **内置苹果官方恢复镜像下载器**，不依赖 Python：直接请求 `osrecovery.apple.com`，把 843 MB 的 `BaseSystem.dmg` 下到桌面
 - 点「一键写入」后自动完成：格式化为 FAT32（卷标 `OCRECOVERY`）→ 建 `com.apple.recovery.boot` → 拷贝两个文件 → SHA256 比对 → chunklist 分块校验 → 完成提示
+- U 盘若是全新未分区（无盘符），会自动 `Initialize-Disk` + `New-Partition` 分配盘符再往下走
 - **启动即检查 C 盘压缩状态**：显示磁盘总容量、C 盘大小、可用空间、最多可压出多少、当前未分配多少；未压缩时标红并写进日志
 - **「压缩磁盘…」按钮**：弹窗里填要压出多少 GB（默认 120，上限自动算），确认后自动执行 `Resize-Partition`
 - 右下角「技术说明」列出每一步手工等价命令（`Format-Volume`、`diskpart`、`Copy-Item`、`Get-FileHash`），以及 Rufus / Etcher 为什么不能用
@@ -218,6 +232,20 @@ python macrecovery.py -b Mac-937A206F2EE63C01 -m 00000000000000000 -o com.apple.
 ---
 
 ## 更新记录
+
+### 恢复盘制作助手 v1.2.0 — 2026-12-11
+
+**安全加固**
+
+- **只认 USB 移动盘**：候选列表只收 `BusType = USB`，本机磁盘不会出现；写入前再用 `Get-Disk` 复核总线类型与 `IsBoot` / `IsSystem` 标记，任一不符立即拦截
+- **容量门槛 8 GB**：小于 8 GB 在列表内标红「⚠ 小于 8 GB，无法制作」，点写入会弹窗拒绝；全部盘都太小时整区红字提示换盘
+- C 盘压缩新增反向保护：C 盘若位于 USB 设备上则拒绝压缩
+- 新增 `Test-UsbTarget` 函数集中判定，7 组用例覆盖本机 NVMe / SATA / 3.7 GB / 7.9 GB / 8.0 GB / 117 GB / 设备拔出
+
+**改进**
+
+- 全新 U 盘（无分区无盘符）自动 `Initialize-Disk` + `New-Partition` 后继续写入
+- 写入日志改为 ①准备分区 ②格式化 ③chunklist ④dmg ⑤校验，步骤号固定不跳号
 
 ### 恢复盘制作助手 v1.1.0 — 2026-12-11
 
