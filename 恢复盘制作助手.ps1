@@ -1,0 +1,712 @@
+﻿# 恢复盘制作助手 —— 把 macOS BaseSystem.dmg 写入 U 盘，做成 OpenCore 能识别的恢复盘
+# 需以管理员身份运行（会自己提权），文件保存为 UTF-8 with BOM
+param([switch]$Elevated)
+
+$ErrorActionPreference = 'Continue'
+
+$script:Version  = '1.0.0'
+$script:BuildDate = '2026-12-11'
+$script:AppName  = '恢复盘制作助手'
+
+# 与 EFI 配套的 Sequoia 15.8 恢复源
+$script:BoardId  = 'Mac-937A206F2EE63C01'
+$script:Mlb      = '00000000000000000'
+$script:MinDmgBytes = 700MB
+
+# ---------------------------------------------------------------- 提权
+function Test-Admin {
+    $id = [Security.Principal.WindowsIdentity]::GetCurrent()
+    $p  = New-Object Security.Principal.WindowsPrincipal($id)
+    return $p.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+}
+
+if (-not (Test-Admin)) {
+    Start-Process -FilePath 'powershell.exe' -Verb RunAs -ArgumentList @(
+        '-NoProfile', '-ExecutionPolicy', 'Bypass',
+        '-File', ('"' + $PSCommandPath + '"'), '-Elevated'
+    )
+    exit
+}
+
+Add-Type -AssemblyName System.Windows.Forms
+Add-Type -AssemblyName System.Drawing
+[System.Windows.Forms.Application]::EnableVisualStyles()
+
+$script:ImageDir = $null
+$script:UsbList  = @()
+$script:Busy     = $false
+
+# ---------------------------------------------------------------- 工具函数
+function Get-SearchDirs {
+    $list = New-Object System.Collections.ArrayList
+    if ($PSScriptRoot) { [void]$list.Add($PSScriptRoot) }
+    [void]$list.Add([Environment]::GetFolderPath('Desktop'))
+    [void]$list.Add((Join-Path $env:USERPROFILE 'Desktop'))
+    [void]$list.Add((Join-Path $env:USERPROFILE 'Downloads'))
+    [void]$list.Add((Join-Path $env:USERPROFILE 'OpenCoreDeploy\com.apple.recovery.boot'))
+    $out = @()
+    foreach ($d in $list) {
+        if ($d -and (Test-Path -LiteralPath $d)) { if ($out -notcontains $d) { $out += $d } }
+    }
+    return $out
+}
+
+function Find-RecoveryImage {
+    foreach ($root in (Get-SearchDirs)) {
+        $hits = Get-ChildItem -LiteralPath $root -Recurse -Filter 'BaseSystem.dmg' -File -ErrorAction SilentlyContinue -Depth 3
+        foreach ($h in $hits) {
+            $cnk = Join-Path $h.DirectoryName 'BaseSystem.chunklist'
+            if ((Test-Path -LiteralPath $cnk) -and ($h.Length -gt $script:MinDmgBytes)) {
+                return @{ Dir = $h.DirectoryName; Dmg = $h.FullName; Chunk = $cnk }
+            }
+        }
+    }
+    return $null
+}
+
+function Get-UsbDisks {
+    $res = @()
+    foreach ($d in (Get-Disk | Where-Object { $_.BusType -eq 'USB' -and -not $_.IsBoot -and -not $_.IsSystem })) {
+        $p = Get-Partition -DiskNumber $d.Number -ErrorAction SilentlyContinue | Where-Object { $_.DriveLetter } | Select-Object -First 1
+        if (-not $p) { continue }
+        $v = Get-Volume -DriveLetter $p.DriveLetter -ErrorAction SilentlyContinue
+        $res += [pscustomobject]@{
+            DiskNumber = $d.Number
+            Letter     = [string]$p.DriveLetter
+            Label      = $(if ($v) { $v.FileSystemLabel } else { '' })
+            Fs         = $(if ($v) { $v.FileSystem } else { '' })
+            SizeGB     = [math]::Round($d.Size/1GB, 2)
+            Display    = ('{0}:  {1} GB  {2}  {3}' -f $p.DriveLetter, [math]::Round($d.Size/1GB,2), $(if ($v) { $v.FileSystem } else { '?' }), $(if ($v -and $v.FileSystemLabel) { '(' + $v.FileSystemLabel + ')' } else { '' }))
+        }
+    }
+    return $res
+}
+
+function Test-Chunklist([string]$dmgPath, [string]$cnkPath) {
+    try {
+        $fs = [System.IO.File]::OpenRead($cnkPath)
+        $br = New-Object System.IO.BinaryReader($fs)
+        $magic = $br.ReadBytes(4)
+        if ([System.Text.Encoding]::ASCII.GetString($magic) -ne 'CNKL') { $br.Close(); $fs.Close(); return @{ Ok = $false; Msg = 'chunklist 文件头不是 CNKL' } }
+        $null = $br.ReadUInt32()
+        $null = $br.ReadByte()
+        $null = $br.ReadByte()
+        $null = $br.ReadByte()
+        $null = $br.ReadByte()
+        $chunkCount = [int64]$br.ReadUInt64()
+        $null = $br.ReadUInt64()
+        $null = $br.ReadUInt64()
+        $sizes = New-Object 'System.Collections.Generic.List[uint32]'
+        $hashes = New-Object 'System.Collections.Generic.List[byte[]]'
+        for ($i = 0; $i -lt $chunkCount; $i++) {
+            $sizes.Add($br.ReadUInt32())
+            $hashes.Add($br.ReadBytes(32))
+        }
+        $br.Close(); $fs.Close()
+
+        $dfs = [System.IO.File]::OpenRead($dmgPath)
+        $sha = [System.Security.Cryptography.SHA256]::Create()
+        $bad = 0
+        $total = 0L
+        for ($i = 0; $i -lt $chunkCount; $i++) {
+            $len = [int]$sizes[$i]
+            $buf = New-Object byte[] $len
+            $read = 0
+            while ($read -lt $len) {
+                $n = $dfs.Read($buf, $read, $len - $read)
+                if ($n -le 0) { break }
+                $read += $n
+            }
+            $total += $read
+            $h = $sha.ComputeHash($buf, 0, $read)
+            if ([Convert]::ToBase64String($h) -ne [Convert]::ToBase64String($hashes[$i])) { $bad++ }
+        }
+        $rest = $dfs.Length - $total
+        $dfs.Close(); $sha.Dispose()
+        if ($bad -gt 0) { return @{ Ok = $false; Msg = ('分块校验失败：{0}/{1} 块不匹配' -f $bad, $chunkCount) } }
+        if ($rest -ne 0) { return @{ Ok = $false; Msg = ('文件长度不匹配，多出 {0} 字节' -f $rest) } }
+        return @{ Ok = $true; Msg = ('分块校验通过：{0} 块' -f $chunkCount) }
+    } catch {
+        return @{ Ok = $false; Msg = '校验异常：' + $_.Exception.Message }
+    }
+}
+
+function New-RandomHex([int]$len) {
+    $chars = '0123456789ABCDEF'.ToCharArray()
+    $rng = [System.Security.Cryptography.RandomNumberGenerator]::Create()
+    $buf = New-Object byte[] $len
+    $rng.GetBytes($buf)
+    $sb = New-Object System.Text.StringBuilder
+    foreach ($b in $buf) { [void]$sb.Append($chars[$b % 16]) }
+    return $sb.ToString()
+}
+
+function Get-AppleSession {
+    $req = [System.Net.HttpWebRequest]::Create('http://osrecovery.apple.com/')
+    $req.Method = 'GET'
+    $req.Host = 'osrecovery.apple.com'
+    $req.UserAgent = 'InternetRecovery/1.0'
+    $req.KeepAlive = $false
+    $req.Timeout = 30000
+    $resp = $req.GetResponse()
+    $sc = $resp.Headers['Set-Cookie']
+    $resp.Close()
+    if (-not $sc) { throw '没拿到 session cookie' }
+    foreach ($part in ($sc -split ';')) {
+        $t = $part.Trim()
+        if ($t.StartsWith('session=')) { return $t }
+    }
+    throw 'Set-Cookie 里没有 session'
+}
+
+function Get-AppleImageInfo([string]$session) {
+    $body = @(
+        ('cid=' + (New-RandomHex 16)),
+        ('sn=' + $script:Mlb),
+        ('bid=' + $script:BoardId),
+        ('k=' + (New-RandomHex 64)),
+        ('fg=' + (New-RandomHex 64)),
+        'os=default'
+    ) -join "`n"
+    $bytes = [System.Text.Encoding]::ASCII.GetBytes($body)
+
+    $req = [System.Net.HttpWebRequest]::Create('http://osrecovery.apple.com/InstallationPayload/RecoveryImage')
+    $req.Method = 'POST'
+    $req.Host = 'osrecovery.apple.com'
+    $req.UserAgent = 'InternetRecovery/1.0'
+    $req.ContentType = 'text/plain'
+    $req.KeepAlive = $false
+    $req.Timeout = 60000
+    $req.CookieContainer = New-Object System.Net.CookieContainer
+    $req.CookieContainer.SetCookies((New-Object System.Uri 'http://osrecovery.apple.com/'), $session)
+    $req.ContentLength = $bytes.Length
+    $s = $req.GetRequestStream()
+    $s.Write($bytes, 0, $bytes.Length)
+    $s.Close()
+
+    $resp = $req.GetResponse()
+    $sr = New-Object System.IO.StreamReader($resp.GetResponseStream())
+    $text = $sr.ReadToEnd()
+    $sr.Close(); $resp.Close()
+
+    $info = @{}
+    foreach ($line in ($text -split "`n")) {
+        $idx = $line.IndexOf(': ')
+        if ($idx -gt 0) { $info[$line.Substring(0, $idx)] = $line.Substring($idx + 2).Trim() }
+    }
+    foreach ($k in 'AU','AT','CU','CT','AP') {
+        if (-not $info.ContainsKey($k)) { throw ('返回内容缺少字段 ' + $k + '：' + $text.Substring(0, [Math]::Min(200, $text.Length))) }
+    }
+    return $info
+}
+
+function Save-AppleFile([string]$url, [string]$session, [string]$outFile, [scriptblock]$onProgress) {
+    $req = [System.Net.HttpWebRequest]::Create($url)
+    $req.Method = 'GET'
+    $req.Host = ([uri]$url).Host
+    $req.UserAgent = 'InternetRecovery/1.0'
+    $req.KeepAlive = $false
+    $req.Timeout = 120000
+    $req.ReadWriteTimeout = 120000
+    $req.CookieContainer = New-Object System.Net.CookieContainer
+    $req.CookieContainer.Add((New-Object System.Uri $url), (New-Object System.Net.Cookie('AssetToken', $session)))
+
+    $resp = $req.GetResponse()
+    $total = [int64]$resp.ContentLength
+    $in = $resp.GetResponseStream()
+    $out = [System.IO.File]::Create($outFile)
+    $buf = New-Object byte[] (1MB)
+    $done = 0L
+    while ($true) {
+        $n = $in.Read($buf, 0, $buf.Length)
+        if ($n -le 0) { break }
+        $out.Write($buf, 0, $n)
+        $done += $n
+        if ($onProgress) { & $onProgress $done $total }
+    }
+    $out.Close(); $in.Close(); $resp.Close()
+    return @{ Bytes = $done; Total = $total }
+}
+
+# ---------------------------------------------------------------- 窗体
+$form = New-Object System.Windows.Forms.Form
+$form.Text = $script:AppName + ' v' + $script:Version + ' — 写入 macOS 恢复镜像到 U 盘'
+$form.Size = New-Object System.Drawing.Size(920, 800)
+$form.StartPosition = 'CenterScreen'
+$form.BackColor = [System.Drawing.Color]::FromArgb(248, 249, 251)
+$form.Font = New-Object System.Drawing.Font('Microsoft YaHei UI', 9)
+
+$title = New-Object System.Windows.Forms.Label
+$title.Text = $script:AppName
+$title.Font = New-Object System.Drawing.Font('Microsoft YaHei UI', 16, [System.Drawing.FontStyle]::Bold)
+$title.ForeColor = [System.Drawing.Color]::FromArgb(30, 41, 59)
+$title.Location = New-Object System.Drawing.Point(18, 12)
+$title.Size = New-Object System.Drawing.Size(300, 32)
+$form.Controls.Add($title)
+
+$verLabel = New-Object System.Windows.Forms.Label
+$verLabel.Text = 'v' + $script:Version
+$verLabel.Font = New-Object System.Drawing.Font('Microsoft YaHei UI', 10, [System.Drawing.FontStyle]::Bold)
+$verLabel.ForeColor = [System.Drawing.Color]::FromArgb(37, 99, 235)
+$verLabel.Location = New-Object System.Drawing.Point(180, 20)
+$verLabel.AutoSize = $true
+$form.Controls.Add($verLabel)
+
+$sub = New-Object System.Windows.Forms.Label
+$sub.Text = '插入 U 盘 → 自动识别 → 点「一键写入」→ 格式化 FAT32 → 拷贝 BaseSystem → 校验 → 完成'
+$sub.ForeColor = [System.Drawing.Color]::FromArgb(100, 116, 139)
+$sub.Location = New-Object System.Drawing.Point(20, 46)
+$sub.Size = New-Object System.Drawing.Size(860, 20)
+$form.Controls.Add($sub)
+
+# ---------------------------------------------------------------- 镜像区
+$imgBox = New-Object System.Windows.Forms.GroupBox
+$imgBox.Text = '① 恢复镜像'
+$imgBox.Location = New-Object System.Drawing.Point(18, 72)
+$imgBox.Size = New-Object System.Drawing.Size(866, 118)
+$imgBox.BackColor = [System.Drawing.Color]::White
+$form.Controls.Add($imgBox)
+
+$imgState = New-Object System.Windows.Forms.Label
+$imgState.Location = New-Object System.Drawing.Point(12, 22)
+$imgState.Size = New-Object System.Drawing.Size(830, 20)
+$imgState.Font = New-Object System.Drawing.Font('Microsoft YaHei UI', 10, [System.Drawing.FontStyle]::Bold)
+$imgBox.Controls.Add($imgState)
+
+$imgDetail = New-Object System.Windows.Forms.Label
+$imgDetail.Location = New-Object System.Drawing.Point(12, 46)
+$imgDetail.Size = New-Object System.Drawing.Size(830, 20)
+$imgDetail.ForeColor = [System.Drawing.Color]::FromArgb(100, 116, 139)
+$imgBox.Controls.Add($imgDetail)
+
+$scanBtn = New-Object System.Windows.Forms.Button
+$scanBtn.Text = '重新扫描'
+$scanBtn.Location = New-Object System.Drawing.Point(12, 74)
+$scanBtn.Size = New-Object System.Drawing.Size(96, 30)
+$scanBtn.FlatStyle = 'Flat'
+$imgBox.Controls.Add($scanBtn)
+
+$pickBtn = New-Object System.Windows.Forms.Button
+$pickBtn.Text = '选择文件'
+$pickBtn.Location = New-Object System.Drawing.Point(116, 74)
+$pickBtn.Size = New-Object System.Drawing.Size(96, 30)
+$pickBtn.FlatStyle = 'Flat'
+$imgBox.Controls.Add($pickBtn)
+
+$dlBtn = New-Object System.Windows.Forms.Button
+$dlBtn.Text = '自动下载（约 843 MB）'
+$dlBtn.Location = New-Object System.Drawing.Point(220, 74)
+$dlBtn.Size = New-Object System.Drawing.Size(190, 30)
+$dlBtn.FlatStyle = 'Flat'
+$dlBtn.BackColor = [System.Drawing.Color]::FromArgb(37, 99, 235)
+$dlBtn.ForeColor = [System.Drawing.Color]::White
+$imgBox.Controls.Add($dlBtn)
+
+$noteLbl = New-Object System.Windows.Forms.Label
+$noteLbl.Text = '找不到镜像时：可点「自动下载」直接抓苹果官方恢复镜像（无需 Python），也可手动把 BaseSystem.dmg + BaseSystem.chunklist 放到桌面'
+$noteLbl.Location = New-Object System.Drawing.Point(420, 78)
+$noteLbl.Size = New-Object System.Drawing.Size(432, 34)
+$noteLbl.ForeColor = [System.Drawing.Color]::FromArgb(148, 163, 184)
+$noteLbl.Font = New-Object System.Drawing.Font('Microsoft YaHei UI', 8)
+$imgBox.Controls.Add($noteLbl)
+
+# ---------------------------------------------------------------- U 盘区
+$usbBox = New-Object System.Windows.Forms.GroupBox
+$usbBox.Text = '② 目标 U 盘'
+$usbBox.Location = New-Object System.Drawing.Point(18, 198)
+$usbBox.Size = New-Object System.Drawing.Size(866, 92)
+$usbBox.BackColor = [System.Drawing.Color]::White
+$form.Controls.Add($usbBox)
+
+$usbCombo = New-Object System.Windows.Forms.ComboBox
+$usbCombo.Location = New-Object System.Drawing.Point(12, 26)
+$usbCombo.Size = New-Object System.Drawing.Size(560, 24)
+$usbCombo.DropDownStyle = 'DropDownList'
+$usbBox.Controls.Add($usbCombo)
+
+$usbRefresh = New-Object System.Windows.Forms.Button
+$usbRefresh.Text = '刷新'
+$usbRefresh.Location = New-Object System.Drawing.Point(584, 25)
+$usbRefresh.Size = New-Object System.Drawing.Size(80, 26)
+$usbRefresh.FlatStyle = 'Flat'
+$usbBox.Controls.Add($usbRefresh)
+
+$usbWarn = New-Object System.Windows.Forms.Label
+$usbWarn.Text = '⚠ 写入会清空所选 U 盘的全部数据，请确认盘内没有需要保留的文件'
+$usbWarn.Location = New-Object System.Drawing.Point(12, 56)
+$usbWarn.Size = New-Object System.Drawing.Size(830, 20)
+$usbWarn.ForeColor = [System.Drawing.Color]::FromArgb(185, 28, 28)
+$usbWarn.Font = New-Object System.Drawing.Font('Microsoft YaHei UI', 8)
+$usbBox.Controls.Add($usbWarn)
+
+# ---------------------------------------------------------------- 写入区
+$goBtn = New-Object System.Windows.Forms.Button
+$goBtn.Text = '一键写入 U 盘'
+$goBtn.Location = New-Object System.Drawing.Point(18, 300)
+$goBtn.Size = New-Object System.Drawing.Size(866, 46)
+$goBtn.FlatStyle = 'Flat'
+$goBtn.BackColor = [System.Drawing.Color]::FromArgb(22, 163, 74)
+$goBtn.ForeColor = [System.Drawing.Color]::White
+$goBtn.Font = New-Object System.Drawing.Font('Microsoft YaHei UI', 12, [System.Drawing.FontStyle]::Bold)
+$form.Controls.Add($goBtn)
+
+$bar = New-Object System.Windows.Forms.ProgressBar
+$bar.Location = New-Object System.Drawing.Point(18, 352)
+$bar.Size = New-Object System.Drawing.Size(866, 18)
+$bar.Minimum = 0
+$bar.Maximum = 100
+$form.Controls.Add($bar)
+
+$stateLbl = New-Object System.Windows.Forms.Label
+$stateLbl.Text = '待机'
+$stateLbl.Location = New-Object System.Drawing.Point(20, 374)
+$stateLbl.Size = New-Object System.Drawing.Size(860, 20)
+$stateLbl.ForeColor = [System.Drawing.Color]::FromArgb(51, 65, 85)
+$form.Controls.Add($stateLbl)
+
+# ---------------------------------------------------------------- 日志
+$logBox = New-Object System.Windows.Forms.TextBox
+$logBox.Location = New-Object System.Drawing.Point(18, 400)
+$logBox.Size = New-Object System.Drawing.Size(866, 300)
+$logBox.Multiline = $true
+$logBox.ScrollBars = 'Vertical'
+$logBox.ReadOnly = $true
+$logBox.BackColor = [System.Drawing.Color]::FromArgb(15, 23, 42)
+$logBox.ForeColor = [System.Drawing.Color]::FromArgb(203, 213, 225)
+$logBox.Font = New-Object System.Drawing.Font('Consolas', 9)
+$form.Controls.Add($logBox)
+
+$docBtn = New-Object System.Windows.Forms.Button
+$docBtn.Text = '技术说明'
+$docBtn.Location = New-Object System.Drawing.Point(700, 708)
+$docBtn.Size = New-Object System.Drawing.Size(90, 30)
+$docBtn.FlatStyle = 'Flat'
+$form.Controls.Add($docBtn)
+
+$exitBtn = New-Object System.Windows.Forms.Button
+$exitBtn.Text = '退出'
+$exitBtn.Location = New-Object System.Drawing.Point(796, 708)
+$exitBtn.Size = New-Object System.Drawing.Size(88, 30)
+$exitBtn.FlatStyle = 'Flat'
+$form.Controls.Add($exitBtn)
+
+function Write-Log([string]$msg) {
+    $line = '[' + (Get-Date -Format 'HH:mm:ss') + '] ' + $msg
+    $logBox.AppendText($line + "`r`n")
+    $logBox.SelectionStart = $logBox.TextLength
+    $logBox.ScrollToCaret()
+    $stateLbl.Text = $msg
+    [System.Windows.Forms.Application]::DoEvents()
+}
+
+function Set-Bar([int]$pct) {
+    if ($pct -lt 0) { $pct = 0 }
+    if ($pct -gt 100) { $pct = 100 }
+    $bar.Value = $pct
+    [System.Windows.Forms.Application]::DoEvents()
+}
+
+# ---------------------------------------------------------------- 状态刷新
+function Update-Image {
+    $img = Find-RecoveryImage
+    if ($img) {
+        $script:ImageDir = $img
+        $mb = [math]::Round((Get-Item -LiteralPath $img.Dmg).Length/1MB, 1)
+        $imgState.Text = '✔ 已就绪'
+        $imgState.ForeColor = [System.Drawing.Color]::FromArgb(22, 163, 74)
+        $imgDetail.Text = ('{0}  ({1} MB)  目录：{2}' -f 'BaseSystem.dmg', $mb, $img.Dir)
+        $imgDetail.ForeColor = [System.Drawing.Color]::FromArgb(100, 116, 139)
+    } else {
+        $script:ImageDir = $null
+        $imgState.Text = '✘ 未找到恢复镜像'
+        $imgState.ForeColor = [System.Drawing.Color]::FromArgb(220, 38, 38)
+        $imgDetail.Text = '需要 BaseSystem.dmg（>700 MB）+ BaseSystem.chunklist，放在桌面或点「自动下载」'
+        $imgDetail.ForeColor = [System.Drawing.Color]::FromArgb(185, 28, 28)
+    }
+}
+
+function Update-Usb {
+    $usbCombo.Items.Clear()
+    $script:UsbList = @(Get-UsbDisks)
+    if ($script:UsbList.Count -eq 0) {
+        [void]$usbCombo.Items.Add('（未检测到 U 盘，请插入后点刷新）')
+        $usbCombo.SelectedIndex = 0
+    } else {
+        foreach ($u in $script:UsbList) { [void]$usbCombo.Items.Add($u.Display) }
+        $usbCombo.SelectedIndex = 0
+    }
+}
+
+# ---------------------------------------------------------------- 写入流程
+function Invoke-Write {
+    if ($script:Busy) { return }
+    if (-not $script:ImageDir) { [void][System.Windows.Forms.MessageBox]::Show('还没有找到恢复镜像。请点「自动下载」或手动放到桌面。', '缺少镜像', 'OK', 'Warning'); return }
+    if ($script:UsbList.Count -eq 0) { [void][System.Windows.Forms.MessageBox]::Show('没有检测到 U 盘。', '缺少 U 盘', 'OK', 'Warning'); return }
+
+    $u = $script:UsbList[$usbCombo.SelectedIndex]
+    $msg = ('即将格式化 {0}:（{1} GB，卷标 OCRECOVERY）' + "`r`n`r`n" + '这个过程会彻底清空该盘上的所有数据，且不可恢复。' + "`r`n`r`n" + '确认继续吗？') -f $u.Letter, $u.SizeGB
+    if ([System.Windows.Forms.MessageBox]::Show($msg, '确认写入', 'YesNo', 'Warning') -ne 'Yes') { Write-Log '已取消'; return }
+
+    $script:Busy = $true
+    $goBtn.Enabled = $false
+    try {
+        Set-Bar 5
+        Write-Log ('开始写入 → ' + $u.Letter + ':')
+
+        Write-Log '① 格式化为 FAT32...'
+        Format-Volume -DriveLetter $u.Letter -FileSystem FAT32 -NewFileSystemLabel 'OCRECOVERY' -Force -Confirm:$false | Out-Null
+        Start-Sleep -Milliseconds 800
+        $v = Get-Volume -DriveLetter $u.Letter -ErrorAction SilentlyContinue
+        if (-not $v -or $v.FileSystem -ne 'FAT32') { throw '格式化后文件系统不是 FAT32' }
+        Write-Log ('   完成，卷标 ' + $v.FileSystemLabel + ' / ' + $v.FileSystem)
+        Set-Bar 15
+
+        $dst = ($u.Letter + ':\com.apple.recovery.boot')
+        New-Item -ItemType Directory -Force -Path $dst | Out-Null
+
+        Write-Log '② 复制 BaseSystem.chunklist...'
+        Copy-Item -LiteralPath $script:ImageDir.Chunk -Destination $dst -Force
+        Set-Bar 18
+
+        Write-Log '③ 复制 BaseSystem.dmg（843 MB，约 1-3 分钟）...'
+        $srcDmg = $script:ImageDir.Dmg
+        $total = (Get-Item -LiteralPath $srcDmg).Length
+        $inS = [System.IO.File]::OpenRead($srcDmg)
+        $outS = [System.IO.File]::Create((Join-Path $dst 'BaseSystem.dmg'))
+        $buf = New-Object byte[] (4MB)
+        $done = 0L
+        $lastPct = 0
+        while (($n = $inS.Read($buf, 0, $buf.Length)) -gt 0) {
+            $outS.Write($buf, 0, $n)
+            $done += $n
+            $pct = 18 + [int](75 * $done / $total)
+            if ($pct -ne $lastPct) { Set-Bar $pct; $lastPct = $pct }
+        }
+        $outS.Close(); $inS.Close()
+        Write-Log ('   完成，' + [math]::Round($done/1MB,1) + ' MB')
+        Set-Bar 94
+
+        Write-Log '④ 校验文件完整性...'
+        $a = (Get-FileHash -LiteralPath $srcDmg -Algorithm SHA256).Hash
+        $b = (Get-FileHash -LiteralPath (Join-Path $dst 'BaseSystem.dmg') -Algorithm SHA256).Hash
+        if ($a -ne $b) { throw '拷贝后 SHA256 不一致' }
+        Write-Log '   SHA256 一致'
+
+        $ck = Test-Chunklist $srcDmg $script:ImageDir.Chunk
+        if ($ck.Ok) { Write-Log ('   ' + $ck.Msg) } else { Write-Log ('   ⚠ ' + $ck.Msg + '（不影响写入，但可能镜像不完整）') }
+
+        Set-Bar 100
+        Write-Log '===== 写入完成 ====='
+        Write-Log ('U 盘 ' + $u.Letter + ': 已就绪：\com.apple.recovery.boot\BaseSystem.dmg')
+        Write-Log '下一步：插到目标机 → 开机按 F12 → 选 UEFI 项 → OpenCore 菜单中选「macOS Base System」'
+        [void][System.Windows.Forms.MessageBox]::Show(('写入完成。' + "`r`n`r`n" + 'U 盘 {0}: 已可直接用于 OpenCore 引导。' + "`r`n`r`n" + '保持卷标 OCRECOVERY、FAT32 不要改动。') -f $u.Letter, '完成', 'OK', 'Information')
+    } catch {
+        Write-Log ('【失败】' + $_.Exception.Message)
+        [void][System.Windows.Forms.MessageBox]::Show($_.Exception.Message, '写入失败', 'OK', 'Error')
+    } finally {
+        $script:Busy = $false
+        $goBtn.Enabled = $true
+        Update-Usb
+    }
+}
+
+# ---------------------------------------------------------------- 自动下载
+function Invoke-Download {
+    if ($script:Busy) { return }
+    $script:Busy = $true
+    $dlBtn.Enabled = $false
+    try {
+        $dir = Join-Path ([Environment]::GetFolderPath('Desktop')) 'com.apple.recovery.boot'
+        New-Item -ItemType Directory -Force -Path $dir | Out-Null
+        Write-Log '连接苹果恢复服务器...'
+        Set-Bar 1
+        $sess = Get-AppleSession
+        Write-Log ('拿到 session：' + $sess.Substring(0, [Math]::Min(24, $sess.Length)) + '...')
+
+        Write-Log ('请求镜像信息（board-id = ' + $script:BoardId + '）...')
+        $info = Get-AppleImageInfo $sess
+        Write-Log ('产品: ' + $info['AP'])
+        Write-Log ('镜像地址: ' + $info['AU'])
+        Set-Bar 3
+
+        Write-Log '下载 BaseSystem.chunklist...'
+        $r1 = Save-AppleFile $info['CU'] $info['CT'] (Join-Path $dir 'BaseSystem.chunklist') $null
+        Write-Log ('   完成 ' + $r1.Bytes + ' 字节')
+
+        Write-Log '下载 BaseSystem.dmg（约 843 MB，视网速 5-20 分钟）...'
+        $cb = {
+            param($done, $total)
+            if ($total -gt 0) {
+                $pct = 3 + [int](90 * $done / $total)
+                $bar.Value = [Math]::Min(93, $pct)
+            }
+            if ($done % (64MB) -lt (1MB)) {
+                $stateLbl.Text = ('下载中 ' + [math]::Round($done/1MB,1) + ' / ' + [math]::Round($total/1MB,1) + ' MB')
+            }
+            [System.Windows.Forms.Application]::DoEvents()
+        }
+        $r2 = Save-AppleFile $info['AU'] $info['AT'] (Join-Path $dir 'BaseSystem.dmg') $cb
+        Write-Log ('   完成 ' + [math]::Round($r2.Bytes/1MB,1) + ' MB')
+
+        Set-Bar 95
+        Write-Log '分块校验...'
+        $ck = Test-Chunklist (Join-Path $dir 'BaseSystem.dmg') (Join-Path $dir 'BaseSystem.chunklist')
+        if ($ck.Ok) { Write-Log ('   ' + $ck.Msg) } else { Write-Log ('   ⚠ ' + $ck.Msg) }
+
+        Set-Bar 100
+        Write-Log ('下载完成 → ' + $dir)
+        Update-Image
+        [void][System.Windows.Forms.MessageBox]::Show('下载完成，镜像已就绪，可以点「一键写入 U 盘」了。', '下载完成', 'OK', 'Information')
+    } catch {
+        Write-Log ('【下载失败】' + $_.Exception.Message)
+        [void][System.Windows.Forms.MessageBox]::Show($_.Exception.Message, '下载失败', 'OK', 'Error')
+    } finally {
+        $script:Busy = $false
+        $dlBtn.Enabled = $true
+    }
+}
+
+# ---------------------------------------------------------------- 技术说明
+$script:DocText = @'
+本工具的每一步，等价于下面这些手工命令。想自己动手时照抄即可。
+
+━━━ 一、下载恢复镜像 ━━━
+
+方法 A（本工具内置，推荐）
+点「自动下载」，内部就是照 OpenCorePkg 的 macrecovery 实现的：
+  1. GET  http://osrecovery.apple.com/        取 Set-Cookie 里的 session
+  2. POST http://osrecovery.apple.com/InstallationPayload/RecoveryImage
+     body 用换行符 \n 分隔（不是 &）：
+       cid=<16位随机HEX>            ← 必须 16 位，32 位会被拒（Bad cid length）
+       sn=00000000000000000
+       bid=Mac-937A206F2EE63C01      ← Sequoia 15.8 的 board-id
+       k=<64位随机HEX>
+       fg=<64位随机HEX>
+       os=default
+     响应里 AU=镜像地址 AT=镜像会话 CU=校验文件地址 CT=校验会话 AP=产品
+  3. GET AU，请求头带 Cookie: AssetToken=<AT>，响应体即 BaseSystem.dmg
+  4. GET CU，Cookie: AssetToken=<CT>，得到 BaseSystem.chunklist
+
+方法 B（命令行走 macrecovery.py，需要 Python）
+  cd OpenCorePkg\Utilities\macrecovery
+  python macrecovery.py -b Mac-937A206F2EE63C01 -m 00000000000000000 -o com.apple.recovery.boot -n BaseSystem download
+  python macrecovery.py -o com.apple.recovery.boot -n BaseSystem verify
+
+方法 C（手动）
+把别人已下好的 BaseSystem.dmg 和 BaseSystem.chunklist 直接放到桌面。
+
+━━━ 二、格式化 U 盘为 FAT32 ━━━
+
+  Format-Volume -DriveLetter D -FileSystem FAT32 -NewFileSystemLabel OCRECOVERY -Force
+
+等价 diskpart：
+  diskpart
+  list disk
+  select disk 1
+  clean
+  create partition primary
+  format fs=fat32 quick label=OCRECOVERY
+  assign letter=D
+  exit
+
+图形界面：此电脑 → 右键 U 盘 → 格式化 → 文件系统 FAT32 → 卷标 OCRECOVERY
+
+━━━ 三、复制文件 ━━━
+
+  mkdir D:\com.apple.recovery.boot
+  Copy-Item C:\...\BaseSystem.dmg       D:\com.apple.recovery.boot\
+  Copy-Item C:\...\BaseSystem.chunklist D:\com.apple.recovery.boot\
+
+━━━ 四、校验 ━━━
+
+  Get-FileHash D:\com.apple.recovery.boot\BaseSystem.dmg -Algorithm SHA256
+
+本工具还会做 chunklist 分块校验：读 CNKL 头，逐块比 SHA256，块数与总长必须完全对应。
+
+━━━ 五、不能做的事 ━━━
+
+· 不要用 Rufus / BalenaEtcher / UltraISO / 软碟通：它们只认 ISO，BaseSystem.dmg 不是 ISO
+· 不要改成 exFAT 或 NTFS：OpenCore 只能读 FAT32 和 HFS+
+· 不要把 dmg 放在根目录：必须在 com.apple.recovery.boot 文件夹里
+· 不要漏掉 chunklist：缺了它 OpenCore 会拒绝加载
+· 文件夹名与文件名大小写必须一致
+'@
+
+$docBtn.Add_Click({
+    $dlg = New-Object System.Windows.Forms.Form
+    $dlg.Text = '技术说明 — 每一步对应的命令'
+    $dlg.Size = New-Object System.Drawing.Size(780, 700)
+    $dlg.StartPosition = 'CenterParent'
+    $dlg.BackColor = [System.Drawing.Color]::FromArgb(248, 249, 251)
+    $dlg.Font = New-Object System.Drawing.Font('Microsoft YaHei UI', 9)
+    $dlg.MinimizeBox = $false
+    $tb = New-Object System.Windows.Forms.TextBox
+    $tb.Location = New-Object System.Drawing.Point(12, 12)
+    $tb.Size = New-Object System.Drawing.Size(742, 596)
+    $tb.Multiline = $true
+    $tb.ReadOnly = $true
+    $tb.ScrollBars = 'Vertical'
+    $tb.WordWrap = $true
+    $tb.BackColor = [System.Drawing.Color]::White
+    $tb.Font = New-Object System.Drawing.Font('Consolas', 9)
+    $tb.Text = $script:DocText.Replace("`r`n", "`n")
+    $dlg.Controls.Add($tb)
+    $cb = New-Object System.Windows.Forms.Button
+    $cb.Text = '复制全文'
+    $cb.Location = New-Object System.Drawing.Point(574, 620)
+    $cb.Size = New-Object System.Drawing.Size(84, 30)
+    $cb.Add_Click({ Set-Clipboard -Value $script:DocText; $cb.Text = '已复制' })
+    $dlg.Controls.Add($cb)
+    $ok = New-Object System.Windows.Forms.Button
+    $ok.Text = '关闭'
+    $ok.Location = New-Object System.Drawing.Point(666, 620)
+    $ok.Size = New-Object System.Drawing.Size(88, 30)
+    $ok.BackColor = [System.Drawing.Color]::FromArgb(37, 99, 235)
+    $ok.ForeColor = [System.Drawing.Color]::White
+    $ok.Add_Click({ $dlg.Close() })
+    $dlg.Controls.Add($ok)
+    [void]$dlg.ShowDialog($form)
+})
+
+# ---------------------------------------------------------------- 事件绑定
+$scanBtn.Add_Click({ Update-Image; Write-Log '已重新扫描镜像' })
+$usbRefresh.Add_Click({ Update-Usb; Write-Log ('检测到 ' + $script:UsbList.Count + ' 个 U 盘') })
+$goBtn.Add_Click({ Invoke-Write })
+$dlBtn.Add_Click({ Invoke-Download })
+$exitBtn.Add_Click({ $form.Close() })
+
+$pickBtn.Add_Click({
+    $ofd = New-Object System.Windows.Forms.OpenFileDialog
+    $ofd.Title = '选择 BaseSystem.dmg'
+    $ofd.Filter = 'BaseSystem.dmg|BaseSystem.dmg|所有文件|*.*'
+    if ($ofd.ShowDialog() -eq 'OK') {
+        $dir = Split-Path $ofd.FileName
+        $cnk = Join-Path $dir 'BaseSystem.chunklist'
+        if (-not (Test-Path -LiteralPath $cnk)) {
+            [void][System.Windows.Forms.MessageBox]::Show('同目录下没有 BaseSystem.chunklist，两个文件必须放在一起。', '缺少 chunklist', 'OK', 'Warning')
+            return
+        }
+        $script:ImageDir = @{ Dir = $dir; Dmg = $ofd.FileName; Chunk = $cnk }
+        $mb = [math]::Round((Get-Item -LiteralPath $ofd.FileName).Length/1MB,1)
+        $imgState.Text = '✔ 已就绪（手动选择）'
+        $imgState.ForeColor = [System.Drawing.Color]::FromArgb(22, 163, 74)
+        $imgDetail.Text = ('BaseSystem.dmg  ({0} MB)  目录：{1}' -f $mb, $dir)
+        Write-Log ('已加载镜像：' + $ofd.FileName)
+    }
+})
+
+$form.Add_Shown({
+    Write-Log ($script:AppName + ' v' + $script:Version + '（构建 ' + $script:BuildDate + '）已启动')
+    Update-Image
+    Update-Usb
+    if ($script:ImageDir) { Write-Log ('镜像就绪：' + $script:ImageDir.Dmg) } else { Write-Log '未找到镜像，可点「自动下载」' }
+    Write-Log ('检测到 ' + $script:UsbList.Count + ' 个可写 U 盘')
+})
+
+$form.Add_FormClosing({
+    if ($script:Busy) {
+        if ([System.Windows.Forms.MessageBox]::Show('正在写入中，确定要退出吗？', '确认', 'YesNo', 'Warning') -ne 'Yes') { $_.Cancel = $true }
+    }
+})
+
+[void]$form.ShowDialog()
