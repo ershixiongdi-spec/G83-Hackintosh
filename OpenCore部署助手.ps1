@@ -24,7 +24,7 @@ Add-Type -AssemblyName System.Drawing
 
 # ---------------------------------------------------------------- 版本信息
 $script:AppName    = 'OpenCore EFI 部署助手'
-$script:Version    = '1.1.0'
+$script:Version    = '1.2.0'
 $script:BuildDate  = '2026-12-11'
 $script:RepoUrl    = 'https://github.com/ershixiongdi-spec/G83-Hackintosh'
 
@@ -311,10 +311,116 @@ $form.Controls.Add($runAll)
 
 $refresh = New-Object System.Windows.Forms.Button
 $refresh.Text = '重新检测'
-$refresh.Location = New-Object System.Drawing.Point(730, 798)
-$refresh.Size = New-Object System.Drawing.Size(174, 30)
+$refresh.Location = New-Object System.Drawing.Point(730, 794)
+$refresh.Size = New-Object System.Drawing.Size(82, 32)
 $refresh.FlatStyle = 'Flat'
 $form.Controls.Add($refresh)
+
+$prereqBtn = New-Object System.Windows.Forms.Button
+$prereqBtn.Text = '安装必读'
+$prereqBtn.Location = New-Object System.Drawing.Point(822, 794)
+$prereqBtn.Size = New-Object System.Drawing.Size(82, 32)
+$prereqBtn.FlatStyle = 'Flat'
+$prereqBtn.Font = New-Object System.Drawing.Font('Microsoft YaHei UI', 9, [System.Drawing.FontStyle]::Bold)
+$prereqBtn.ForeColor = [System.Drawing.Color]::FromArgb(180, 83, 9)
+$form.Controls.Add($prereqBtn)
+
+# ---------------------------------------------------------------- 安装必读
+$script:PrereqText = @'
+七步绿色只说明「引导」搭好了：EFI 进了 ESP、OpenCore 启动项建好、顺序设对。
+真正点开机装 macOS 之前，还差两样东西。
+
+━━━ 第一步：给 macOS 腾空间 ━━━
+
+· 建议把 C 盘从 237 GB 压到 115 GB 左右，空出约 120 GB 未分配空间
+· 压缩完不要新建分区，让磁盘工具在安装时自己格式化
+· 操作路径：Win+X → 磁盘管理 → 右键 C 盘 → 压缩卷 → 输入 122880（单位 MB）
+· 如果压缩上限不到 120 GB，先关闭休眠（管理员 CMD 执行 powercfg /h off）再试
+
+━━━ 第二步：准备恢复镜像 ━━━
+
+· 需要一个约 884 MB 的 BaseSystem.dmg + BaseSystem.chunklist
+· 放在 com.apple.recovery.boot 文件夹里（文件夹名一个字都不能改）
+· 本机 ESP 只有 256 MB，装不下，所以只能另找地方放
+
+方案 A｜U 盘（推荐）
+· 8 GB 以上 U 盘，格式化为 FAT32
+· 根目录建 com.apple.recovery.boot，把两个文件放进去
+· 插着开机，OpenCore 选单里就会出现「macOS Base System」
+· 做完 U 盘还能留着备用，不动机器上任何分区
+
+方案 B｜内置小分区
+· 在压缩出来的空间尾部划一个 1.2 GB 的 FAT32 分区，卷标 OCRECOVERY
+· 跟之前那台 G83 的做法一样，把 com.apple.recovery.boot 放进去
+· 不占 U 盘，但要在 Windows 里多一次分区操作
+
+━━━ 然后才开始装 ━━━
+
+重启 → 开机按 F12 → 选 OpenCore → 选「macOS Base System」
+→ 进入恢复环境 → 磁盘工具 → 把 120 GB 未分配空间抹成 APFS → 开始安装
+
+━━━ 两条必须记住的 ━━━
+
+① 安装器里只能选「未分配的空间」
+   它和 Windows 的 C 盘（显示为主分区 1xx GB）只差不到 1 GB，看错就全没了。
+   如果弹出「需要格式化此分区」，立刻取消，说明选错了。
+
+② 装完 macOS 后，Windows 会把自己排回第一启动项
+   需要重新跑本工具的第 ⑦ 步，把 OpenCore 调回第一顺位，否则开机会直接进 Windows。
+
+━━━ 装完进系统后必装两个包 ━━━
+
+· WhateverXe-Graphics-0.4.6.pkg（核显加速，不装会白屏 + 鼠标卡顿）
+· TGLDmic-HAL-startup-fix.pkg（内置麦克风）
+安装顺序无所谓，装完重启。成功后「关于本机」应显示 Intel Iris Xe Graphics、VRAM 1536 MB。
+'@
+
+function Show-PrereqDialog {
+    $dlg = New-Object System.Windows.Forms.Form
+    $dlg.Text = '安装必读 — 七步之后还差什么（v' + $script:Version + '）'
+    $dlg.Size = New-Object System.Drawing.Size(760, 700)
+    $dlg.StartPosition = 'CenterParent'
+    $dlg.BackColor = [System.Drawing.Color]::FromArgb(248, 249, 251)
+    $dlg.Font = New-Object System.Drawing.Font('Microsoft YaHei UI', 9)
+    $dlg.MinimizeBox = $false
+    $dlg.MaximizeBox = $false
+
+    $tb = New-Object System.Windows.Forms.TextBox
+    $tb.Location = New-Object System.Drawing.Point(14, 14)
+    $tb.Size = New-Object System.Drawing.Size(716, 590)
+    $tb.Multiline = $true
+    $tb.ReadOnly = $true
+    $tb.ScrollBars = 'Vertical'
+    $tb.WordWrap = $true
+    $tb.BackColor = [System.Drawing.Color]::White
+    $tb.ForeColor = [System.Drawing.Color]::FromArgb(30, 41, 59)
+    $tb.Font = New-Object System.Drawing.Font('Microsoft YaHei UI', 9)
+    $tb.Text = $script:PrereqText.Replace("`r`n", "`n")
+    $dlg.Controls.Add($tb)
+
+    $copyBtn = New-Object System.Windows.Forms.Button
+    $copyBtn.Text = '复制全文'
+    $copyBtn.Location = New-Object System.Drawing.Point(560, 618)
+    $copyBtn.Size = New-Object System.Drawing.Size(80, 32)
+    $copyBtn.FlatStyle = 'Flat'
+    $copyBtn.Add_Click({ Set-Clipboard -Value $script:PrereqText; $copyBtn.Text = '已复制' })
+    $dlg.Controls.Add($copyBtn)
+
+    $closeBtn = New-Object System.Windows.Forms.Button
+    $closeBtn.Text = '知道了'
+    $closeBtn.Location = New-Object System.Drawing.Point(650, 618)
+    $closeBtn.Size = New-Object System.Drawing.Size(80, 32)
+    $closeBtn.FlatStyle = 'Flat'
+    $closeBtn.BackColor = [System.Drawing.Color]::FromArgb(37, 99, 235)
+    $closeBtn.ForeColor = [System.Drawing.Color]::White
+    $closeBtn.Add_Click({ $dlg.Close() })
+    $dlg.Controls.Add($closeBtn)
+    $dlg.AcceptButton = $closeBtn
+
+    [void]$dlg.ShowDialog($form)
+}
+
+$prereqBtn.Add_Click({ Show-PrereqDialog })
 
 # ---------------------------------------------------------------- 日志
 function Write-Log([string]$msg) {
@@ -620,6 +726,14 @@ function Update-All {
         $c.Detail.Text = $r.Msg
     }
     Update-Info
+    $allDone = $true
+    foreach ($k in $script:Ctl.Keys) { if (-not $script:Ctl[$k].Status.Text.StartsWith('✔')) { $allDone = $false } }
+    if ($allDone -and -not $script:HintedDone) {
+        $script:HintedDone = $true
+        Write-Log '七步已全部完成 —— 但这只是「引导」部分。'
+        Write-Log '开始安装前还需：① 压缩 C 盘腾出约 120 GB 未分配  ② 准备 BaseSystem.dmg 恢复镜像'
+        Write-Log '详细步骤见右下角「安装必读」按钮。'
+    }
 }
 
 $runAll.Add_Click({
