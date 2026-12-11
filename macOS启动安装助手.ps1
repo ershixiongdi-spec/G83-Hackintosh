@@ -4,7 +4,7 @@ param([switch]$Elevated)
 
 $ErrorActionPreference = 'Continue'
 
-$script:Version  = '1.3.0'
+$script:Version  = '1.4.0'
 $script:BuildDate = '2026-12-11'
 $script:AppName  = 'macOS启动安装助手'
 
@@ -491,10 +491,20 @@ $form.Controls.Add($logBox)
 
 $docBtn = New-Object System.Windows.Forms.Button
 $docBtn.Text = '技术说明'
-$docBtn.Location = New-Object System.Drawing.Point(700, 822)
-$docBtn.Size = New-Object System.Drawing.Size(90, 30)
+$docBtn.Location = New-Object System.Drawing.Point(596, 822)
+$docBtn.Size = New-Object System.Drawing.Size(88, 30)
 $docBtn.FlatStyle = 'Flat'
 $form.Controls.Add($docBtn)
+
+$guideBtn = New-Object System.Windows.Forms.Button
+$guideBtn.Text = '装机步骤'
+$guideBtn.Location = New-Object System.Drawing.Point(690, 822)
+$guideBtn.Size = New-Object System.Drawing.Size(92, 30)
+$guideBtn.FlatStyle = 'Flat'
+$guideBtn.BackColor = [System.Drawing.Color]::FromArgb(37, 99, 235)
+$guideBtn.ForeColor = [System.Drawing.Color]::White
+$guideBtn.Font = New-Object System.Drawing.Font('Microsoft YaHei UI', 9, [System.Drawing.FontStyle]::Bold)
+$form.Controls.Add($guideBtn)
 
 $exitBtn = New-Object System.Windows.Forms.Button
 $exitBtn.Text = '退出'
@@ -930,40 +940,168 @@ $script:DocText = @'
 · 文件夹名与文件名大小写必须一致
 '@
 
-$docBtn.Add_Click({
+# ---------------------------------------------------------------- 装机步骤
+$script:GuideText = @'
+装机全流程 · 从关机到第一次进 macOS 桌面
+============================================
+
+【开始前的状态确认】
+  ✔ 引导已就绪：OpenCore 已进 ESP，启动项已建好
+  ✔ 恢复盘已做好：U 盘是 FAT32、卷标 OCRECOVERY，
+     根目录下有 com.apple.recovery.boot\BaseSystem.dmg
+  ✔ 空间已腾出：本工具 ④ 区显示「✔ 空间已就绪」，未分配约 120 GB
+  三项齐了再往下走，缺一项都会卡住。
+
+
+━━━ 第 1 步　完全关机 ━━━
+
+  选「关机」，不要选「重启」。
+  关机后再插上那个 FAT32 的 U 盘（卷标 OCRECOVERY）。
+  关机再开机，BIOS 才会重新枚举 USB 启动项；从 Windows 里「重启」
+  常常会直接跳过 USB，这是最常见的踩坑点。
+
+
+━━━ 第 2 步　开机连按 F12 ━━━
+
+  进 Boot Menu，选带 UEFI: 前缀的那一项（你的 U 盘名字）。
+  不要选没有 UEFI 的 Legacy 项，Legacy 引导读不到 OpenCore。
+  按一下开机键就开始连点，别等 logo 出来才按。
+
+
+━━━ 第 3 步　进 OpenCore 选单 ━━━
+
+  会看到几个图标，选「macOS Base System」——这就是 U 盘里的恢复环境。
+  如果只看到 Windows 图标，说明 U 盘没被认出来，检查三件事：
+    · U 盘是不是还插着（有时会松）
+    · 是不是 FAT32（exFAT/NTFS 一律不认）
+    · com.apple.recovery.boot 文件夹名有没有写错一个字母
+
+
+━━━ 第 4 步　进恢复环境后，先抹盘 ━━━
+
+  打开「磁盘工具」→ 菜单栏「显示」→「显示所有设备」
+    （这一步必须做，否则看不到内部磁盘的空闲空间）
+  然后选内部那块 238 GB 的盘（不是 U 盘），点右上「分区」→
+  点 + 加一个分区 → 大小填 120 GB → 格式选 APFS → 应用。
+
+  ⚠ 两个绝对不要：
+    · 不要在磁盘工具里点「抹掉」整块磁盘，会把 Windows 一起抹掉
+    · 分区时不要动到标着 Windows 或 C: 的那一块
+
+
+━━━ 第 5 步　退出磁盘工具，开始安装 ━━━
+
+  回到恢复环境主界面 →「安装 macOS Sequoia」→ 同意协议 →
+  目标盘选刚建的 APFS 卷 → 开始。
+
+  期间会自动重启 2~3 次。每次重启都要再按 F12 选 U 盘，
+  然后在 OpenCore 里选「macOS Installer」或新出现的那个 macOS 卷，
+  让它继续装。中途千万别拔 U 盘。
+
+
+━━━ 第 6 步　首次配置 ━━━
+
+  选语言、连 Wi-Fi（Intel 无线网卡驱动生效才有信号）、建账号。
+  到桌面就算装完了。
+
+
+============================================
+装完之后两件事
+============================================
+
+【一】Windows 会抢回第一启动项
+
+  macOS 装完后，主板 NVRAM 里的启动顺序会被改，开机默认又进 Windows。
+  解决办法二选一：
+    · 重新跑一次 OpenCore部署助手 的第 ⑦ 步「设置启动顺序」
+    · 或者在 BIOS 里把 OpenCore 调回第一位
+
+【二】时间会差 8 小时
+
+  Windows 把硬件时钟当本地时间，macOS 当 UTC，所以两边差 8 小时。
+  在 Windows 里用管理员权限打开 CMD，执行：
+
+  reg add "HKLM\SYSTEM\CurrentControlSet\Control\TimeZoneInformation" /v RealTimeIsUniversal /t REG_DWORD /d 1 /f
+
+  执行完重启一次 Windows，再回 macOS 看时间对不对。
+
+
+============================================
+在 macOS 里继续：macOS装机助手
+============================================
+
+  仓库里还有两个文件，是给装完系统之后用的：
+
+    macOS装机助手.sh       主程序（bash 脚本）
+    macOS装机助手.command  双击启动版
+
+  用法（FAT32 的 U 盘存不住执行权限，必须先拷出来）：
+
+    1. 把这两个文件从 U 盘拷到 macOS 桌面
+    2. 打开「终端」，执行：
+         cd ~/Desktop
+         chmod +x macOS装机助手.sh macOS装机助手.command
+    3. 双击 macOS装机助手.command，或执行 ./macOS装机助手.sh
+
+  它提供 8 项功能：
+    1) 系统概览与显卡加速检查（机型伪装、显存、SIP 状态）
+    2) 磁盘布局（确认双系统分区对不对）
+    3) OpenCore EFI 检查 + 一键备份到桌面
+    4) 时间时区修复（双系统必做）
+    5) 第三方 kext 加载情况（Lilu/WhateverGreen/VirtualSMC/AppleALC…）
+    6) 硬件功能自检（Wi-Fi、蓝牙、音频、电池、亮度、睡眠）
+    7) 常用系统调整（允许任何来源、显示隐藏文件等）
+    8) 生成诊断报告到桌面，可直接拖进对话让我看
+
+  全程只读为主，涉及写入的每一步都会单独问你 y/N。
+'@
+
+function Show-DocDialog([string]$title, [string]$text, [int]$w, [int]$h, [string]$fontName) {
+    $script:LastDoc = $text
     $dlg = New-Object System.Windows.Forms.Form
-    $dlg.Text = '技术说明 — 每一步对应的命令'
-    $dlg.Size = New-Object System.Drawing.Size(780, 700)
+    $dlg.Text = $title
+    $dlg.Size = New-Object System.Drawing.Size($w, $h)
     $dlg.StartPosition = 'CenterParent'
     $dlg.BackColor = [System.Drawing.Color]::FromArgb(248, 249, 251)
     $dlg.Font = New-Object System.Drawing.Font('Microsoft YaHei UI', 9)
     $dlg.MinimizeBox = $false
     $tb = New-Object System.Windows.Forms.TextBox
     $tb.Location = New-Object System.Drawing.Point(12, 12)
-    $tb.Size = New-Object System.Drawing.Size(742, 596)
+    $tb.Size = New-Object System.Drawing.Size(($w - 40), ($h - 108))
     $tb.Multiline = $true
     $tb.ReadOnly = $true
     $tb.ScrollBars = 'Vertical'
     $tb.WordWrap = $true
     $tb.BackColor = [System.Drawing.Color]::White
-    $tb.Font = New-Object System.Drawing.Font('Consolas', 9)
-    $tb.Text = $script:DocText.Replace("`r`n", "`n")
+    $tb.Font = New-Object System.Drawing.Font($fontName, 9)
+    $tb.Text = $text.Replace("`r`n", "`n")
     $dlg.Controls.Add($tb)
+
     $cb = New-Object System.Windows.Forms.Button
     $cb.Text = '复制全文'
-    $cb.Location = New-Object System.Drawing.Point(574, 620)
+    $cb.Location = New-Object System.Drawing.Point(($w - 212), ($h - 82))
     $cb.Size = New-Object System.Drawing.Size(84, 30)
-    $cb.Add_Click({ Set-Clipboard -Value $script:DocText; $cb.Text = '已复制' })
+    $cb.Add_Click({ Set-Clipboard -Value $script:LastDoc; $this.Text = '已复制' })
     $dlg.Controls.Add($cb)
+
     $ok = New-Object System.Windows.Forms.Button
     $ok.Text = '关闭'
-    $ok.Location = New-Object System.Drawing.Point(666, 620)
+    $ok.Location = New-Object System.Drawing.Point(($w - 120), ($h - 82))
     $ok.Size = New-Object System.Drawing.Size(88, 30)
     $ok.BackColor = [System.Drawing.Color]::FromArgb(37, 99, 235)
     $ok.ForeColor = [System.Drawing.Color]::White
-    $ok.Add_Click({ $dlg.Close() })
+    $ok.FlatStyle = 'Flat'
+    $ok.Add_Click({ $this.FindForm().Close() })
     $dlg.Controls.Add($ok)
+    $dlg.CancelButton = $ok
     [void]$dlg.ShowDialog($form)
+}
+    $docBtn.Add_Click({
+    Show-DocDialog '技术说明 — 每一步对应的命令' $script:DocText 780 700 'Consolas'
+})
+
+$guideBtn.Add_Click({
+    Show-DocDialog '装机步骤 — 从关机到第一次进 macOS 桌面' $script:GuideText 840 780 'Microsoft YaHei UI'
 })
 
 # ---------------------------------------------------------------- 事件绑定
