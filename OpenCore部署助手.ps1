@@ -66,37 +66,70 @@ function Get-Plists {
     return $null
 }
 
-function Get-PlistValue([string]$path, [string]$key) {
+function Get-PlistDict($doc, [string]$keyPath) {
+    if (-not $doc) { return $null }
+    $dict = $doc.SelectSingleNode('/plist/dict')
+    if (-not $dict) { return $null }
+    if ([string]::IsNullOrWhiteSpace($keyPath)) { return $dict }
+    foreach ($seg in ($keyPath -split '/')) {
+        if ([string]::IsNullOrWhiteSpace($seg)) { continue }
+        $nodes = @($dict.ChildNodes | Where-Object { $_.NodeType -eq 'Element' })
+        $next = $null
+        for ($i = 0; $i -lt ($nodes.Count - 1); $i++) {
+            if ($nodes[$i].Name -eq 'key' -and $nodes[$i].InnerText.Trim() -eq $seg) {
+                if ($nodes[$i + 1].Name -eq 'dict') { $next = $nodes[$i + 1] }
+                break
+            }
+        }
+        if (-not $next) { return $null }
+        $dict = $next
+    }
+    return $dict
+}
+
+# 三码位于 PlatformInfo > Generic 这一层，必须按嵌套路径查找，不能只看根 dict
+function Get-PlistValue([string]$path, [string]$key, [string]$keyPath = 'PlatformInfo/Generic') {
     try {
         $doc = New-Object System.Xml.XmlDocument
+        $doc.XmlResolver = $null
         $doc.Load($path)
-        $dict = $doc.SelectSingleNode('/plist/dict')
+        $dict = Get-PlistDict $doc $keyPath
         if (-not $dict) { return $null }
         $nodes = @($dict.ChildNodes | Where-Object { $_.NodeType -eq 'Element' })
-        for ($i = 0; $i -lt $nodes.Count - 1; $i++) {
-            if ($nodes[$i].Name -eq 'key' -and $nodes[$i].InnerText -eq $key) {
-                return $nodes[$i + 1].InnerText
+        for ($i = 0; $i -lt ($nodes.Count - 1); $i++) {
+            if ($nodes[$i].Name -eq 'key' -and $nodes[$i].InnerText.Trim() -eq $key) {
+                $v = $nodes[$i + 1].InnerText
+                if ($null -eq $v) { return $null }
+                return $v.Trim()
             }
         }
     } catch { }
     return $null
 }
 
-function Set-PlistValue([string]$path, [string]$key, [string]$value) {
+function Set-PlistValue([string]$path, [string]$key, [string]$value, [string]$keyPath = 'PlatformInfo/Generic') {
     $doc = New-Object System.Xml.XmlDocument
+    $doc.XmlResolver = $null
     $doc.PreserveWhitespace = $true
     $doc.Load($path)
-    $dict = $doc.SelectSingleNode('/plist/dict')
-    if (-not $dict) { throw 'config.plist 结构异常：找不到 /plist/dict' }
+    $dict = Get-PlistDict $doc $keyPath
+    if (-not $dict) { throw ('config.plist 结构异常：找不到 /plist/dict/' + ($keyPath -replace '/', '/dict/')) }
     $nodes = @($dict.ChildNodes | Where-Object { $_.NodeType -eq 'Element' })
-    for ($i = 0; $i -lt $nodes.Count - 1; $i++) {
-        if ($nodes[$i].Name -eq 'key' -and $nodes[$i].InnerText -eq $key) {
+    for ($i = 0; $i -lt ($nodes.Count - 1); $i++) {
+        if ($nodes[$i].Name -eq 'key' -and $nodes[$i].InnerText.Trim() -eq $key) {
             $nodes[$i + 1].InnerText = $value
             $doc.Save($path)
+            # XmlDocument 保存时会自动给 DOCTYPE 补一个空的内部子集 []，
+            # ocvalidate / OpenCore 解析器遇到这个会报 Couldn't parse serialized file，必须还原
+            $raw = [System.IO.File]::ReadAllText($path)
+            if ($raw -match '<!DOCTYPE[^\r\n]*?\[\]>') {
+                $raw = [regex]::Replace($raw, '<!DOCTYPE([^\r\n]*?)\[\]>', '<!DOCTYPE$1>')
+                [System.IO.File]::WriteAllText($path, $raw, (New-Object System.Text.UTF8Encoding($false)))
+            }
             return $true
         }
     }
-    throw ("config.plist 里找不到键：" + $key)
+    throw ("config.plist 里找不到键：" + $key + "（位置 " + $keyPath + "）")
 }
 
 function Get-FreeLetter {
