@@ -1,6 +1,6 @@
 #!/bin/bash
 # ============================================================
-#  macOS装机助手 v1.0.0
+#  macOS装机助手 v1.1.0
 #  dynabook G83 / i5-1145G7 黑苹果 · macOS 侧检查与收尾工具
 #
 #  用法（FAT32 的 U 盘拷不进执行权限，必须先拷到桌面）：
@@ -12,7 +12,7 @@
 #    或直接：  bash ~/Desktop/macOS装机助手.sh
 # ============================================================
 
-VERSION="1.0.0"
+VERSION="1.1.0"
 LINE="────────────────────────────────────────────────────────"
 
 c_reset="\033[0m"; c_red="\033[31m"; c_grn="\033[32m"
@@ -31,6 +31,40 @@ need_sudo() {
     if sudo -n true 2>/dev/null; then return 0; fi
     say "${c_yel}这一步需要管理员权限，请输入你的开机密码（输入时不显示字符）${c_reset}"
     sudo -v || { bad "没有拿到管理员权限，已取消"; return 1; }
+}
+
+# 取某个分区的挂载点；未挂载时输出空字符串
+esp_mountpoint() {
+    local mp
+    mp=$(diskutil info "$1" 2>/dev/null | sed -n 's/^[[:space:]]*Mount Point:[[:space:]]*//p' | head -1)
+    case "$mp" in
+        ""|"Not mounted") printf '' ;;
+        *) printf '%s' "$mp" ;;
+    esac
+}
+
+# 依次尝试所有 EFI 分区，输出第一个「真正含 OpenCore」的挂载点
+# 不再写死 /Volumes/EFI —— 挂载点可能叫 EFI 1，也可能是别的名字
+mount_esp() {
+    local id mp
+    for id in $(diskutil list 2>/dev/null | awk '/EFI/ && $NF ~ /^disk[0-9]+s[0-9]+$/ {print $NF}' | sort -u); do
+        mp=$(esp_mountpoint "$id")
+        if [ -z "$mp" ]; then
+            sudo diskutil mount "$id" >/dev/null 2>&1
+            mp=$(esp_mountpoint "$id")
+        fi
+        # 挂不上多半是 Windows 留下的脏 FAT 标志，先修复再挂一次
+        if [ -z "$mp" ]; then
+            sudo fsck_msdos -y "/dev/r${id}" >/dev/null 2>&1
+            sudo diskutil mount "$id" >/dev/null 2>&1
+            mp=$(esp_mountpoint "$id")
+        fi
+        if [ -n "$mp" ] && [ -f "$mp/EFI/OC/OpenCore.efi" ]; then
+            printf '%s' "$mp"
+            return 0
+        fi
+    done
+    return 1
 }
 
 # ────────────────────────────── 1. 系统概览
@@ -65,7 +99,9 @@ show_overview() {
     if echo "$vram" | grep -qi "dynamic\|1536\|2048"; then
         ok "显存有正常数值，核显加速基本可用：$vram"
     else
-        warn "显存信息异常，检查 device-id 与 framebuffer（AAPL,ig-platform-id）"
+        warn "显存信息异常（常见是 7 MB），核显还没加速：$vram"
+        info "需要两件事同时到位：EFI 里有 WhateverXe.kext，并且装过 WhateverXe-Graphics 安装包"
+        info "装完重启再看这里，正常应显示 1536 MB 且 Metal 支持"
     fi
 
     printf "\n%b系统完整性保护（SIP）%b\n" "$c_bold" "$c_reset"
@@ -98,53 +134,59 @@ check_efi() {
     head1 "三、OpenCore EFI 检查与备份"
     need_sudo || { pause_it; return; }
 
-    local esp
-    esp=$(diskutil list | grep -i "EFI" | head -1 | awk '{print $NF}')
-    if [ -z "$esp" ]; then
-        bad "没找到 EFI 分区"
+    local espmp
+    if ! espmp=$(mount_esp); then
+        bad "所有 EFI 分区都没找到含 OpenCore 的目录"
+        say ""
+        say "  ${c_yel}可以手动确认（逐条执行，把 disk0s1 换成你的 EFI 分区）${c_reset}"
+        say "    ${c_cyan}diskutil list | grep -i efi${c_reset}"
+        say "    ${c_cyan}sudo diskutil mount disk0s1${c_reset}"
+        say "    ${c_cyan}ls -1 /Volumes${c_reset}"
+        say "  挂上之后用 Finder 打开那个 EFI 磁盘，把里面的 EFI 文件夹拖到桌面，"
+        say "  效果和自动备份完全一样。"
         pause_it; return
     fi
-    info "EFI 分区：$esp"
-    diskutil mount "$esp" >/dev/null 2>&1
-    if [ ! -d /Volumes/EFI/EFI ]; then
-        bad "挂载失败，没看到 /Volumes/EFI/EFI"
-        pause_it; return
-    fi
-    ok "已挂载到 /Volumes/EFI"
+    ok "EFI 已挂载：$espmp"
 
     printf "\n%bEFI 目录内容%b\n" "$c_bold" "$c_reset"
-    ls -1 /Volumes/EFI/EFI | sed 's/^/  /'
+    ls -1 "$espmp/EFI" | sed 's/^/  /'
 
-    if [ -f /Volumes/EFI/EFI/OC/OpenCore.efi ]; then
+    if [ -f "$espmp/EFI/OC/OpenCore.efi" ]; then
         ok "OpenCore.efi 存在"
         local ver
-        ver=$(strings /Volumes/EFI/EFI/OC/OpenCore.efi 2>/dev/null | grep -m1 -o "REL-[0-9]*-[0-9]*-[0-9]*")
+        ver=$(strings "$espmp/EFI/OC/OpenCore.efi" 2>/dev/null | grep -m1 -o "REL-[0-9]*-[0-9]*-[0-9]*")
         [ -n "$ver" ] && info "版本标记：$ver"
     else
         bad "缺少 OpenCore.efi，引导可能损坏"
     fi
 
     local bootx
-    bootx=$(ls /Volumes/EFI/EFI/BOOT/ 2>/dev/null | head -3 | tr '\n' ' ')
+    bootx=$(ls "$espmp/EFI/BOOT/" 2>/dev/null | head -3 | tr '\n' ' ')
     info "BOOT 目录：$bootx"
 
-    for k in Lilu WhateverGreen VirtualSMC AppleALC; do
-        if [ -f "/Volumes/EFI/EFI/OC/Kexts/$k.kext/Contents/MacOS/$k" ]; then
+    for k in Lilu WhateverGreen WhateverXe VirtualSMC AppleALC; do
+        if [ -d "$espmp/EFI/OC/Kexts/$k.kext" ]; then
             ok "kext 存在：$k"
         else
             warn "kext 缺失：$k"
         fi
     done
 
+    if [ -d "$espmp/EFI/OC/Kexts/WhateverGreen.kext" ] && [ -d "$espmp/EFI/OC/Kexts/WhateverXe.kext" ]; then
+        bad "WhateverGreen 与 WhateverXe 同时在 EFI 里 —— 两者互斥，必须只留一个"
+    fi
+
     printf "\n是否把整个 EFI 备份到桌面？(y/N) "
     read -r ans
     if [ "$ans" = "y" ] || [ "$ans" = "Y" ]; then
         local dst="$HOME/Desktop/EFI备份_$(date +%Y%m%d_%H%M)"
-        cp -R /Volumes/EFI/EFI "$dst" 2>/dev/null
-        if [ -d "$dst" ]; then
+        rm -rf "$dst"
+        cp -R "$espmp/EFI" "$dst" 2>/dev/null
+        if [ -f "$dst/OC/OpenCore.efi" ]; then
             ok "已备份到：$dst"
+            info "含 $(find "$dst" -type f 2>/dev/null | wc -l | tr -d ' ') 个文件"
         else
-            bad "备份失败"
+            bad "备份失败，检查桌面是否可写、磁盘空间是否足够"
         fi
     fi
     pause_it
@@ -188,17 +230,39 @@ show_kext() {
         echo "$km" | awk '{printf "  %-38s %s\n", $6, $7}'
     fi
     printf "\n%b关键驱动逐项确认%b\n" "$c_bold" "$c_reset"
-    check_kext_one "as.vit9696.Lilu"            "Lilu（所有补丁的地基）"
-    check_kext_one "as.vit9696.WhateverGreen"   "WhateverGreen（核显）"
-    check_kext_one "as.vit9696.VirtualSMC"      "VirtualSMC（传感器/电源）"
-    check_kext_one "as.vit9696.AppleALC"        "AppleALC（声卡）"
-    check_kext_one "com.khronokernel.FeatureUnlock" "FeatureUnlock（可选）"
-    check_kext_one "itlwm"                      "itlwm（Intel 无线网卡）"
+    check_kext_one "as.vit9696.Lilu"        "Lilu（所有补丁的地基）"
+    check_kext_one "VirtualSMC"             "VirtualSMC（传感器/电源）"
+    check_kext_one "AppleALC"               "AppleALC（声卡）"
+    check_kext_one "WhateverGreen"          "WhateverGreen（核显通用补丁）"
+    check_kext_one "WhateverXe"             "WhateverXe（Intel Xe 核显适配）"
+    check_kext_one "AppleIntelTGLCompat"    "AppleIntelTGLCompat（Xe 图形驱动本体）"
+    check_kext_one "AMFIPass\|AMFIAnchor"   "AMFI 放行（签名校验绕过）"
+    check_kext_one "itlwm\|AirportItlwm"    "Intel 无线网卡"
+
+    printf "\n%b显卡驱动状态判断%b\n" "$c_bold" "$c_reset"
+    local ks
+    ks=$(kextstat 2>/dev/null)
+    if echo "$ks" | grep -q "WhateverGreen" && echo "$ks" | grep -q "WhateverXe"; then
+        bad "WhateverGreen 与 WhateverXe 同时加载 —— 两者互斥，必须只保留一个"
+    fi
+    if echo "$ks" | grep -q "WhateverXe"; then
+        if echo "$ks" | grep -q "AppleIntelTGLCompat"; then
+            ok "Xe 图形驱动已绑定，核显加速正常"
+        else
+            warn "WhateverXe 已在跑，但图形驱动没绑定 —— 还没装 WhateverXe-Graphics 安装包"
+            info "配套关系：WhateverXe 0.8.7 ↔ WhateverXe-Graphics 0.4.6"
+            info "下载：github.com/b00t0x/WhateverXe-Graphics/releases"
+            info "装完必须重启，重启后再回来看这一项"
+        fi
+    elif echo "$ks" | grep -q "WhateverGreen"; then
+        warn "当前是 WhateverGreen 在管核显，Xe 架构下它会退化成 7 MB 显存"
+        info "要加速必须换成 WhateverXe.kext + WhateverXe-Graphics 安装包"
+    fi
     pause_it
 }
 
 check_kext_one() {
-    if kextstat 2>/dev/null | grep -q "$1"; then
+    if kextstat 2>/dev/null | grep -Eq "$1"; then
         ok "$2"
     else
         warn "$2 —— 未加载"
