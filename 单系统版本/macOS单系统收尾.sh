@@ -3,7 +3,7 @@
 # 适用：dynabook G83/HU、i5-1145G7、Iris Xe，整盘只装了 macOS，没有 Windows
 # 用法：chmod +x 本文件 && ./macOS单系统收尾.sh
 
-VERSION="1.3.0"
+VERSION="1.4.0"
 REPORT="$HOME/Desktop/macOS单系统诊断报告-$(date +%Y%m%d-%H%M).txt"
 
 C_OK="\033[1;32m"; C_NO="\033[1;31m"; C_WARN="\033[1;33m"
@@ -524,7 +524,7 @@ xe_fix_injector() {
 
   if plutil -lint "$cfg" >/dev/null 2>&1 && plutil -convert xml1 -o - "$cfg" 2>/dev/null | grep -q "AMFIAnchorInjector"; then
     ok "Kernel → Add 已加上 AMFIAnchorInjector.kext（第 $cnt 位）"
-    info "重启一次让 injector 生效，再回来按 8 装驱动"
+    info "重启一次让 injector 生效，再回来按 4 装驱动"
   else
     cp "$bak" "$cfg" 2>/dev/null
     no "自动改没成功，已还原，系统不受影响"
@@ -675,18 +675,18 @@ checklist() {
   case "$vram" in
     *1536*|*2048*|*Dynamic*) ok "核显已加速：$vram" ;;
     *) if [ -n "$tgl" ]; then warn "显存异常：${vram:-读不到}，按 1 复查"
-       else no "核显还没加速（显存 ${vram:-读不到}）—— 按 8"; [ -z "$next" ] && next="8"; fi ;;
+       else no "核显还没加速（显存 ${vram:-读不到}）—— 按 4"; [ -z "$next" ] && next="4"; fi ;;
   esac
   if has_output; then ok "声卡有输出设备（alcid：${cur:-默认}）"
-  else no "没有音频输出设备 —— 按 9 试 layout"; [ -z "$next" ] && next="9"; fi
+  else no "没有音频输出设备 —— 按 5 试 layout"; [ -z "$next" ] && next="5"; fi
   hm=$(pmset -g 2>/dev/null | awk '/hibernatemode/{print $2}')
   if [ "$hm" = "0" ]; then ok "睡眠已设为纯内存挂起"
-  else no "hibernatemode=${hm:-读不到}，按 9 选 4 改成 0"; [ -z "$next" ] && next="9"; fi
+  else no "hibernatemode=${hm:-读不到}，按 5 选 4 改成 0"; [ -z "$next" ] && next="5"; fi
 
   echo; echo "  第四步 · 系统设置"
   tz=$(now_tz)
   if [ "$tz" = "Asia/Shanghai" ]; then ok "时区已是 Asia/Shanghai"
-  else no "时区是 ${tz:-读不到} —— 按 4 改"; [ -z "$next" ] && next="4"; fi
+  else no "时区是 ${tz:-读不到} —— 按 6 改"; [ -z "$next" ] && next="6"; fi
 
   echo; echo "  第五步 · 自检与存档"
   wifi=$(networksetup -listallhardwareports 2>/dev/null | grep -A2 "Wi-Fi" | grep "Device" | awk '{print $2}')
@@ -695,38 +695,31 @@ checklist() {
   if system_profiler SPBluetoothDataType 2>/dev/null | grep -q "Bluetooth Power: On"; then ok "蓝牙已开启"
   else warn "蓝牙开关没开"; fi
   if [ -f "$REPORT" ] || ls "$HOME/Desktop/macOS单系统诊断报告"* >/dev/null 2>&1; then ok "已有诊断报告"
-  else warn "还没诊断报告 —— 建议按 7"; fi
+  else warn "还没诊断报告 —— 建议按 9"; fi
 
   echo; echo "  结论"
   if [ -n "$next" ]; then echo "  ★ 现在请按 $next"
-  else ok "必做项全部完成，这台机器可以正常用了"; info "想留档按 7"; fi
-  echo "  标准顺序：3 写 EFI → 1 看现状 → 8 显卡驱动 → 9 声卡电源 → 4 时间 → 6 自检 → 7 存档"
+  else ok "必做项全部完成，这台机器可以正常用了"; info "想留档按 9"; fi
+  echo "  顺序就是编号：1 概览 → 2 磁盘 → 3 写 EFI → 4 显卡 → 5 声卡 → 6 时间 → 7 自检 → 8 kext → 9 存档"
   pause
 }
 
 # ───────────────────────────────────────────── 主循环
 while true; do
   banner
-  echo "  ━━ 第一步 · 先看清现状 ━━"
+  echo "  顺序就是编号，从 1 按到 9 即可"
+  echo
   echo "  1) 系统概览与显卡加速检查"
   echo "  2) 磁盘布局（判断是不是真的单系统）"
-  echo
-  echo "  ━━ 第二步 · 写引导 ━━"
   echo "  3) 把 OpenCore EFI 写进内置盘  ★ 单系统必做"
+  echo "  4) 装 Intel Xe 显卡驱动（前提检查 + 一键安装）"
+  echo "  5) 声卡与电源（layout 试错 + 修睡眠）"
+  echo "  6) 时间与时区"
+  echo "  7) 硬件自检（Wi-Fi/蓝牙/音频/电池）"
+  echo "  8) 第三方 kext 加载情况"
+  echo "  9) 生成诊断报告到桌面"
   echo
-  echo "  ━━ 第三步 · 装驱动 ━━"
-  echo "  8) 装 Intel Xe 显卡驱动（前提检查 + 一键安装）"
-  echo "  9) 声卡与电源（layout 试错 + 修睡眠）"
-  echo
-  echo "  ━━ 第四步 · 系统设置 ━━"
-  echo "  4) 时间与时区"
-  echo
-  echo "  ━━ 第五步 · 自检与存档 ━━"
-  echo "  6) 硬件自检（Wi-Fi/蓝牙/音频/电池）"
-  echo "  5) 第三方 kext 加载情况"
-  echo "  7) 生成诊断报告到桌面"
-  echo
-  echo "  10) 我该按哪个？（按当前状态直接给下一步）"
+  echo "  10) 我该按哪个？（体检一遍，直接告诉你下一步按几）"
   echo "  0) 退出"
   echo
   printf "请选择 [0-10]："
@@ -735,12 +728,12 @@ while true; do
     1) show_overview ;;
     2) show_disk ;;
     3) install_efi ;;
-    4) show_time ;;
-    5) show_kext ;;
-    6) show_hardware ;;
-    7) make_report ;;
-    8) xe_graphics ;;
-    9) sound_power ;;
+    4) xe_graphics ;;
+    5) sound_power ;;
+    6) show_time ;;
+    7) show_hardware ;;
+    8) show_kext ;;
+    9) make_report ;;
     10) checklist ;;
     0) echo "收工。"; exit 0 ;;
     *) echo "  只有 0-7。"; sleep 1 ;;
