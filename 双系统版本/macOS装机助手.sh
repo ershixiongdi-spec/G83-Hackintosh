@@ -1,6 +1,6 @@
 #!/bin/bash
 # ============================================================
-#  macOS装机助手 v1.2.0
+#  macOS装机助手 v1.3.0
 #  dynabook G83 / i5-1145G7 黑苹果 · macOS 侧检查与收尾工具
 #
 #  用法（FAT32 的 U 盘拷不进执行权限，必须先拷到桌面）：
@@ -12,7 +12,7 @@
 #    或直接：  bash ~/Desktop/macOS装机助手.sh
 # ============================================================
 
-VERSION="1.2.0"
+VERSION="1.3.0"
 LINE="────────────────────────────────────────────────────────"
 
 c_reset="\033[0m"; c_red="\033[31m"; c_grn="\033[32m"
@@ -221,7 +221,8 @@ check_efi() {
 # ────────────────────────────── 4. 时间与时区
 fix_time() {
     head1 "四、时间与时区（双系统必做）"
-    info "当前时区：$(systemsetup -gettimezone 2>/dev/null | sed 's/Time Zone: //')"
+    need_sudo || { pause_it; return; }
+    info "当前时区：$(sudo systemsetup -gettimezone 2>/dev/null | sed 's/Time Zone: //')"
     info "当前时间：$(date '+%Y-%m-%d %H:%M:%S')"
     printf "\n"
     say "Windows 把硬件时钟当本地时间，macOS 当 UTC，所以两边会差 8 小时。"
@@ -305,23 +306,37 @@ check_hw() {
     if [ -n "$wifi" ]; then
         info "接口：$wifi"
         if ifconfig "$wifi" 2>/dev/null | grep -q "status: active"; then
-            ok "Wi-Fi 已连接"
+            ok "Wi-Fi 已连接：$(networksetup -getairportnetwork "$wifi" 2>/dev/null | sed 's/.*: //')"
         else
-            warn "Wi-Fi 未连接（也可能是没接热点）"
+            warn "接口在，但没连热点 —— 打开 Wi-Fi 连一个网络就行，驱动不用动"
         fi
     else
         bad "没找到 Wi-Fi 接口，Intel 网卡驱动（AirportItlwm/itlwm）可能没装上"
     fi
 
     printf "\n%b蓝牙%b\n" "$c_bold" "$c_reset"
-    if system_profiler SPBluetoothDataType 2>/dev/null | grep -q "Bluetooth Power: On"; then
+    local btinfo
+    btinfo=$(system_profiler SPBluetoothDataType 2>/dev/null)
+    if ! printf '%s' "$btinfo" | grep -qi "Controller"; then
+        bad "系统里没有蓝牙控制器 —— IntelBluetoothFirmware + BlueToolFixup 没生效"
+    elif printf '%s' "$btinfo" | grep -q "Bluetooth Power: On"; then
         ok "蓝牙已开启"
     else
-        warn "蓝牙未开启或不可用（检查 IntelBluetoothFirmware + BlueToolFixup）"
+        warn "蓝牙控制器在，但开关是关的 —— 去控制中心打开再看"
     fi
 
     printf "\n%b音频%b\n" "$c_bold" "$c_reset"
-    system_profiler SPAudioDataType 2>/dev/null | grep -E "Default Output|Output Channels|:" | head -8 | sed 's/^/  /'
+    local adev
+    adev=$(system_profiler SPAudioDataType 2>/dev/null | grep -E "^ {8}[^ ].*:$" | sed 's/^ *//; s/:$//')
+    if [ -n "$adev" ]; then
+        info "设备清单：$(printf '%s' "$adev" | tr '\n' '、')"
+    fi
+    if system_profiler SPAudioDataType 2>/dev/null | grep -q "Default Output Device: Yes"; then
+        ok "有默认输出设备"
+    else
+        bad "没有任何输出设备（只有麦克风）—— 声卡 layout-id 对不上"
+        info "回主菜单按 10，可以逐个试 layout，不用手敲命令"
+    fi
 
     printf "\n%b电池%b\n" "$c_bold" "$c_reset"
     if pmset -g batt 2>/dev/null | grep -q "InternalBattery"; then
@@ -331,9 +346,13 @@ check_hw() {
     fi
 
     printf "\n%b亮度与睡眠%b\n" "$c_bold" "$c_reset"
-    info "当前亮度：$(brightness 2>/dev/null || echo '需安装 brightness 工具')"
-    info "睡眠设置："
-    pmset -g 2>/dev/null | grep -E "sleep|hibernate" | sed 's/^/    /'
+    info "当前亮度：$(brightness 2>/dev/null || echo '需安装 brightness 工具，也可以直接按 F1/F2')"
+    local hm
+    hm=$(pmset -g 2>/dev/null | awk '/hibernatemode/{print $2}')
+    info "hibernatemode：${hm:-读不到}"
+    if [ "$hm" = "3" ]; then
+        warn "3 是笔记本默认的「休眠到磁盘」，黑苹果容易唤醒黑屏 —— 建议按 10 改成 0"
+    fi
     pause_it
 }
 
@@ -427,6 +446,15 @@ make_report() {
         echo "csr-active-config：$(csr_bytes)"
         echo "WhateverXe：$(kext_ver WhateverXe)  AppleIntelTGLCompat：$(kext_ver AppleIntelTGLCompat)"
         echo "VRAM：$(vram_total)"
+        echo
+        echo "================ 声卡与电源 ================"
+        echo "alcid：$(cur_alcid)"
+        echo "hibernatemode：$(pmset -g 2>/dev/null | awk '/hibernatemode/{print $2}')"
+        echo "--- HDA codec ---"
+        ioreg -l 2>/dev/null | grep -i "IOHDACodec" | head -6
+        echo
+        echo "--- 音频设备（8 空格开头的是设备名）---"
+        system_profiler SPAudioDataType 2>/dev/null | grep -E "^ {4,8}[^ ].*" | head -20
     } > "$f" 2>&1
     ok "报告已保存：$f"
     info "大小：$(du -h "$f" | awk '{print $1}')"
@@ -658,6 +686,176 @@ xe_fix_injector() {
     fi
 }
 
+# ────────────────────────────── 10. 声卡与电源
+ALC_LIST="3 11 13 21 28 30 66 69 77 99"
+
+# 当前 boot-args 里的 alcid
+cur_alcid() {
+    bootargs_now | grep -o 'alcid=[0-9]*' | head -1 | cut -d= -f2
+}
+
+# 把 ioreg 里的 codec 编号统一转成十六进制（有的是十进制，有的带 0x）
+codec_hex() {
+    ioreg -l 2>/dev/null | grep -o 'IOHDACodecVendorID" = [0-9a-fA-Fx]*' \
+        | sed 's/.*= //' | sort -u | while read -r v; do
+            case "$v" in
+                0x*|0X*) printf '%s\n' "$(printf '%s' "$v" | sed 's/^0[xX]//')" ;;
+                "") ;;
+                *)        printf '%x\n' "$v" 2>/dev/null ;;
+            esac
+        done
+}
+
+# 从十六进制串猜 codec 型号（Realtek 的 vendor 是 10ec）
+codec_name() {
+    case "$1" in
+        *10ec0256*) echo "ALC256" ;;
+        *10ec0257*) echo "ALC257" ;;
+        *10ec0236*) echo "ALC236" ;;
+        *10ec0295*) echo "ALC295" ;;
+        *10ec0898*|*10ec0899*) echo "ALC898/899" ;;
+        *10ec0287*) echo "ALC287" ;;
+        *0256*) echo "ALC256" ;;
+        *0257*) echo "ALC257" ;;
+        *) echo "未知" ;;
+    esac
+}
+
+# 是否有可用的输出设备
+has_output() {
+    system_profiler SPAudioDataType 2>/dev/null | grep -q "Default Output Device: Yes"
+}
+
+play_test() {
+    local f
+    for f in /System/Library/Sounds/Glass.aiff /System/Library/Sounds/Ping.aiff; do
+        [ -f "$f" ] && afplay "$f" 2>/dev/null && return 0
+    done
+    return 1
+}
+
+# 改 config.plist 里的 alcid（备份 + 校验 + 失败还原）
+set_alcid() {
+    local id="$1" espmp cfg bak pb key cur new
+    if ! espmp=$(mount_esp); then bad "EFI 挂不上，先跑第 3 项"; return 1; fi
+    cfg="$espmp/EFI/OC/config.plist"
+    [ -f "$cfg" ] || { bad "找不到 config.plist"; return 1; }
+    pb=/usr/libexec/PlistBuddy
+    key="7C436110-AB2A-4BBB-A880-FE41995C9F82"
+
+    cur=$("$pb" -c "Print :NVRAM:Add:$key:boot-args" "$cfg" 2>/dev/null)
+    if [ -z "$cur" ]; then
+        bad "config.plist 里没读到 boot-args（NVRAM → Add → $key）"
+        return 1
+    fi
+
+    case "$cur" in
+        *alcid=*) new=$(printf '%s' "$cur" | sed -E "s/alcid=[0-9]+/alcid=${id}/") ;;
+        *)        new="$cur alcid=${id}" ;;
+    esac
+    if [ "$new" = "$cur" ]; then ok "已经是 alcid=${id}，无需修改"; return 0; fi
+
+    bak="$espmp/EFI/OC/config.plist.bak_$(date +%Y%m%d_%H%M)"
+    cp "$cfg" "$bak" 2>/dev/null || { bad "备份失败，不动它"; return 1; }
+    "$pb" -c "Set :NVRAM:Add:$key:boot-args $new" "$cfg" >/dev/null 2>&1
+
+    if plutil -lint "$cfg" >/dev/null 2>&1 && plutil -convert xml1 -o - "$cfg" 2>/dev/null | grep -q "alcid=${id}"; then
+        ok "boot-args 已改成 alcid=${id}"
+        info "重启后生效：重启完按 6 看有没有「内置扬声器」"
+        return 0
+    fi
+    cp "$bak" "$cfg" 2>/dev/null
+    bad "写入失败，已还原成原样"
+    return 1
+}
+
+sound_power() {
+    head1 "十、声卡与电源"
+    need_sudo || { pause_it; return; }
+
+    printf "%b声卡硬件%b\n" "$c_bold" "$c_reset"
+    local raw name cur hm
+    raw=$(codec_hex | tr '\n' ' ')
+    if [ -n "$raw" ]; then
+        info "codec 编号（十六进制）：$raw"
+        name=$(codec_name "$raw")
+        if [ "$name" = "未知" ]; then
+            warn "没认出 codec 型号，看上面那几行里的 vendor-id"
+        else
+            ok "识别为 Realtek $name"
+        fi
+    else
+        warn "读不到 HDA codec（可能声卡没被 AppleHDAController 接管）"
+        ioreg -l 2>/dev/null | grep -i "IOHDACodec" | head -3 | cut -c1-100 | sed 's/^/  /' 
+    fi
+
+    cur=$(cur_alcid)
+    info "当前 alcid：${cur:-未设置（用 AppleALC 默认 layout）}"
+    if has_output; then
+        ok "有默认输出设备，声卡基本正常"
+    else
+        bad "没有输出设备 —— layout-id 与这台机器的 codec 对不上"
+    fi
+
+    printf "\n%b睡眠%b\n" "$c_bold" "$c_reset"
+    hm=$(pmset -g 2>/dev/null | awk '/hibernatemode/{print $2}')
+    info "hibernatemode：${hm:-读不到}"
+    [ "$hm" = "3" ] && warn "3 会让黑苹果唤醒黑屏，建议改 0"
+
+    while true; do
+        printf "\n%b下一步%b\n" "$c_bold" "$c_reset"
+        say "  1) 播放一声测试音，确认到底有没有声音"
+        say "  2) 换一个 layout-id（改完要重启）"
+        say "  3) 自动试下一个 layout（先看 ${cur:-默认} 有没有声音）"
+        say "  4) 修睡眠：hibernatemode 改 0"
+        say "  0) 返回主菜单"
+        printf "\n请选择 [0-4]："
+        read -r c
+        case "$c" in
+            1)
+                if play_test; then
+                    if has_output; then ok "测试音已播放，听到了就是正常"
+                    else warn "命令执行了，但没有输出设备 —— 换 layout 才会响"; fi
+                else
+                    bad "播放失败，没有可用输出设备"
+                fi
+                ;;
+            2)
+                printf "可选 layout：%s\n" "$ALC_LIST"
+                printf "输入要用的 layout-id（回车取消）："
+                read -r lid
+                if [ -z "$lid" ]; then info "已取消"; continue; fi
+                case "$lid" in
+                    *[!0-9]*) warn "只能输数字，比如 11"; continue ;;
+                esac
+                set_alcid "$lid"
+                ;;
+            3)
+                local next="" i hit=0
+                for i in $ALC_LIST; do
+                    if [ "$hit" = "1" ]; then next="$i"; break; fi
+                    [ "$i" = "$cur" ] && hit=1
+                done
+                [ -z "$cur" ] && next=$(echo "$ALC_LIST" | awk '{print $1}')
+                [ -z "$next" ] && next=$(echo "$ALC_LIST" | awk '{print $1}')
+                info "下一个候选：$next"
+                set_alcid "$next"
+                printf "\n现在重启去试？(y/N) "
+                read -r rr
+                case "$rr" in y|Y) sudo shutdown -r now ;; *) info "手动重启后按 6 检查输出设备" ;; esac
+                ;;
+            4)
+                sudo pmset -a hibernatemode 0 standby 0 autopoweroff 0 >/dev/null 2>&1
+                hm=$(pmset -g 2>/dev/null | awk '/hibernatemode/{print $2}')
+                if [ "$hm" = "0" ]; then ok "已改成 hibernatemode 0（睡眠改为纯内存挂起）"
+                else bad "改不动，检查 SIP 或磁盘权限"; fi
+                ;;
+            0) return ;;
+            *) printf "%b无效选项%b\n" "$c_red" "$c_reset" ;;
+        esac
+    done
+}
+
 # ────────────────────────────── 主菜单
 main_menu() {
     clear
@@ -680,8 +878,9 @@ main_menu() {
     say "  ${c_bold}7${c_reset}) 常用系统调整"
     say "  ${c_bold}8${c_reset}) 生成诊断报告到桌面"
     say "  ${c_bold}9${c_reset}) 装 Intel Xe 显卡驱动（前提检查 + 一键安装）"
+    say "  ${c_bold}10${c_reset}) 声卡与电源（layout 试错 + 修睡眠）"
     say "  ${c_bold}0${c_reset}) 退出"
-    printf "\n请选择 [0-9]："
+    printf "\n请选择 [0-10]："
 }
 
 while true; do
@@ -697,6 +896,7 @@ while true; do
         7) tweaks ;;
         8) make_report ;;
         9) xe_graphics ;;
+        10) sound_power ;;
         0) printf "\n收工。\n"; exit 0 ;;
         *) printf "\n${c_red}无效选项${c_reset}\n"; sleep 1 ;;
     esac
